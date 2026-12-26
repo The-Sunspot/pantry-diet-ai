@@ -9,6 +9,15 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      runner:
+        description: '构建机类型（macos-26-intel 避开 ARM64 排队拥堵，无需等待）'
+        required: false
+        default: 'macos-26-intel'
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-latest
       create_release:
         description: '是否同时发布到 GitHub Releases（方便 iPhone Safari 直接下载 .ipa）'
         required: false
@@ -21,8 +30,8 @@ permissions:
 jobs:
   build-ios:
     name: Build Unsigned Release IPA
-    runs-on: macos-latest
-    timeout-minutes: 40
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
