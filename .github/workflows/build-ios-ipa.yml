@@ -1,0 +1,113 @@
+name: Build Unsigned iOS IPA (SideStore)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: '是否同时发布到 GitHub Releases（方便 iPhone Safari 直接下载 .ipa）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build Unsigned Release IPA
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Expo Prebuild iOS native project
+        env:
+          CI: '1'
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('ios/Podfile.lock', 'package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install || pod install --repo-update
+
+      - name: Build unsigned iOS Release .app via Xcode
+        working-directory: ios
+        run: |
+          set -eo pipefail
+          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
+          SCHEME="${WORKSPACE%.xcworkspace}"
+          echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            clean build 2>&1 | tee /tmp/xcodebuild.log | tail -n 150
+
+      - name: Package Payload into SideStore-ready .ipa
+        run: |
+          set -eo pipefail
+          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Release .app not found!"
+            tail -n 200 /tmp/xcodebuild.log || true
+            exit 1
+          fi
+          rm -rf Payload PantryDietAI-SideStore.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry PantryDietAI-SideStore.ipa Payload
+          ls -lh PantryDietAI-SideStore.ipa
+
+      - name: Upload .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PantryDietAI-SideStore-IPA
+          path: PantryDietAI-SideStore.ipa
+          retention-days: 30
+
+      - name: Publish direct .ipa to GitHub Releases
+        if: ${{ github.event_name == 'push' || inputs.create_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="build-$(date +%Y%m%d-%H%M%S)"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          fi
+          gh release create "$TAG_NAME" PantryDietAI-SideStore.ipa \
+            --title "私厨食记 iOS 安装包 ($TAG_NAME)" \
+            --notes "免签名 Release 构建包：在 iPhone Safari 下载 PantryDietAI-SideStore.ipa 后，打开 SideStore 点右上角 + 选择该文件即可签名安装。"
