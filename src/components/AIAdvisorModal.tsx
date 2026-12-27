@@ -20,6 +20,7 @@ import {
   buildMealMarkdown,
   generateId,
 } from '../utils/nutrition';
+import { SimpleMarkdownText } from './SimpleMarkdownText';
 import { SheetScrollView, SwipeableSheetModal } from './SwipeableSheetModal';
 import { VoiceRecordButton } from './VoiceRecordButton';
 
@@ -325,15 +326,19 @@ export function AIAdvisorModal() {
                       isUser ? styles.bubbleUser : styles.bubbleAI,
                     ]}
                   >
-                    <Text
-                      style={[
-                        styles.bubbleText,
-                        isUser ? styles.bubbleTextUser : styles.bubbleTextAI,
-                      ]}
-                      selectable
-                    >
-                      {msg.content}
-                    </Text>
+                    {isUser ? (
+                      <Text
+                        style={[styles.bubbleText, styles.bubbleTextUser]}
+                        selectable
+                      >
+                        {msg.content}
+                      </Text>
+                    ) : (
+                      <SimpleMarkdownText
+                        content={msg.content}
+                        textColor="#0F172A"
+                      />
+                    )}
 
                     {msg.appliedChanges && msg.appliedChanges.length > 0 && (
                       <View style={styles.mutationCard}>

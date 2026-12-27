@@ -7,7 +7,11 @@ import { Platform } from 'react-native';
 import {
   AIProviderConfig,
   AIRoutingConfig,
+  BodyProfile,
+  BodyWeightRecord,
+  DailyMacroHistoryPoint,
   DayMealMutationOp,
+  DayTrainingMode,
   DishGroup,
   FullBackupPayload,
   Ingredient,
@@ -16,15 +20,18 @@ import {
   LocalUsageSummary,
   MealItemRecord,
   MealType,
+  QuickMemoItem,
   RemoteModelMeta,
   SavedRecipe,
   TrashedItem,
   UserGoals,
+  WeightRecordSource,
 } from '../types/models';
 import { computeMacrosForGrams, formatDateKey, generateId } from '../utils/nutrition';
 import {
   DEFAULT_AI_PROVIDERS,
   DEFAULT_AI_ROUTING,
+  DEFAULT_BODY_PROFILE,
   DEFAULT_USER_GOALS,
   SEED_INGREDIENTS,
   SEED_RECIPES,
@@ -172,6 +179,41 @@ async function migrateAndSeed(db: SQLite.SQLiteDatabase): Promise<void> {
     );
 
     CREATE INDEX IF NOT EXISTS idx_usage_date ON api_usage_logs(date);
+
+    CREATE TABLE IF NOT EXISTS quick_memos (
+      id TEXT PRIMARY KEY NOT NULL,
+      date TEXT NOT NULL,
+      time_label TEXT NOT NULL,
+      content TEXT NOT NULL,
+      is_converted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_quick_memos_date ON quick_memos(date);
+
+    CREATE TABLE IF NOT EXISTS weight_logs (
+      id TEXT PRIMARY KEY NOT NULL,
+      date TEXT NOT NULL,
+      measured_at TEXT NOT NULL,
+      weight_kg REAL NOT NULL,
+      body_fat_pct REAL,
+      bmi REAL,
+      fat_free_mass_kg REAL,
+      skeletal_muscle_kg REAL,
+      water_pct REAL,
+      impedance_ohm REAL,
+      bmr_kcal REAL,
+      source TEXT NOT NULL DEFAULT 'manual',
+      note TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_weight_logs_date ON weight_logs(date);
+
+    CREATE TABLE IF NOT EXISTS day_training_modes (
+      date TEXT PRIMARY KEY NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'rest'
+    );
   `);
 
   // 为已有数据库平滑补齐回收站 deleted_at 字段
@@ -1268,15 +1310,343 @@ export async function replaceDayDishGroupsSnapshot(
   }
 }
 
-// ==================== Full JSON Backup Export & Import ====================
+// ==================== Quick Memos (随手备忘录) CRUD ====================
+
+interface QuickMemoRow {
+  id: string;
+  date: string;
+  time_label: string;
+  content: string;
+  is_converted: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapMemoRow(r: QuickMemoRow): QuickMemoItem {
+  return {
+    id: r.id,
+    date: r.date,
+    timeLabel: r.time_label,
+    content: r.content,
+    isConverted: Boolean(r.is_converted),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export async function listQuickMemosByDate(
+  dateStr: string
+): Promise<QuickMemoItem[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<QuickMemoRow>(
+    `SELECT * FROM quick_memos WHERE date = ? ORDER BY created_at ASC`,
+    dateStr
+  );
+  return rows.map(mapMemoRow);
+}
+
+export async function addQuickMemo(
+  dateStr: string,
+  content: string
+): Promise<QuickMemoItem> {
+  const db = await getDb();
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const item: QuickMemoItem = {
+    id: generateId('memo'),
+    date: dateStr,
+    timeLabel: `${hh}:${mm}`,
+    content: content.trim(),
+    isConverted: false,
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  };
+  await db.runAsync(
+    `INSERT INTO quick_memos (id, date, time_label, content, is_converted, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 0, ?, ?)`,
+    item.id,
+    item.date,
+    item.timeLabel,
+    item.content,
+    item.createdAt,
+    item.updatedAt
+  );
+  return item;
+}
+
+export async function updateQuickMemoContent(
+  id: string,
+  content: string
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE quick_memos SET content = ?, updated_at = ? WHERE id = ?`,
+    content.trim(),
+    new Date().toISOString(),
+    id
+  );
+}
+
+export async function markQuickMemosConverted(
+  ids: string[],
+  isConverted: boolean
+): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const placeholders = ids.map(() => '?').join(',');
+  await db.runAsync(
+    `UPDATE quick_memos SET is_converted = ?, updated_at = ? WHERE id IN (${placeholders})`,
+    isConverted ? 1 : 0,
+    new Date().toISOString(),
+    ...ids
+  );
+}
+
+export async function deleteQuickMemo(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM quick_memos WHERE id = ?`, id);
+}
+
+// ==================== Body Profile, Weight Logs & Training Modes ====================
+
+export async function loadBodyProfile(): Promise<BodyProfile> {
+  const db = await getDb();
+  const stored = await getKvInternal<Partial<BodyProfile>>(
+    db,
+    'body_profile',
+    DEFAULT_BODY_PROFILE
+  );
+  return {
+    ...DEFAULT_BODY_PROFILE,
+    ...stored,
+  };
+}
+
+export async function saveBodyProfile(profile: BodyProfile): Promise<void> {
+  const db = await getDb();
+  await setKvInternal(db, 'body_profile', profile);
+}
+
+interface WeightLogRow {
+  id: string;
+  date: string;
+  measured_at: string;
+  weight_kg: number;
+  body_fat_pct: number | null;
+  bmi: number | null;
+  fat_free_mass_kg: number | null;
+  skeletal_muscle_kg: number | null;
+  water_pct: number | null;
+  impedance_ohm: number | null;
+  bmr_kcal: number | null;
+  source: string;
+  note: string;
+}
+
+function mapWeightRow(r: WeightLogRow): BodyWeightRecord {
+  return {
+    id: r.id,
+    date: r.date,
+    measuredAt: r.measured_at,
+    weightKg: r.weight_kg,
+    bodyFatPct: r.body_fat_pct,
+    bmi: r.bmi,
+    fatFreeMassKg: r.fat_free_mass_kg,
+    skeletalMuscleKg: r.skeletal_muscle_kg,
+    waterPct: r.water_pct,
+    impedanceOhm: r.impedance_ohm,
+    bmrKcal: r.bmr_kcal,
+    source: (r.source as WeightRecordSource) || 'manual',
+    note: r.note || '',
+  };
+}
+
+export async function listWeightRecords(
+  limit = 120
+): Promise<BodyWeightRecord[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<WeightLogRow>(
+    `SELECT * FROM weight_logs ORDER BY date DESC, measured_at DESC LIMIT ?`,
+    limit
+  );
+  return rows.map(mapWeightRow);
+}
+
+export async function saveWeightRecord(
+  input: Omit<BodyWeightRecord, 'id' | 'measuredAt'> & {
+    id?: string;
+    measuredAt?: string;
+  }
+): Promise<BodyWeightRecord> {
+  const db = await getDb();
+  const rec: BodyWeightRecord = {
+    id: input.id || generateId('wlog'),
+    date: input.date,
+    measuredAt: input.measuredAt || new Date().toISOString(),
+    weightKg: input.weightKg,
+    bodyFatPct: input.bodyFatPct ?? null,
+    bmi: input.bmi ?? null,
+    fatFreeMassKg: input.fatFreeMassKg ?? null,
+    skeletalMuscleKg: input.skeletalMuscleKg ?? null,
+    waterPct: input.waterPct ?? null,
+    impedanceOhm: input.impedanceOhm ?? null,
+    bmrKcal: input.bmrKcal ?? null,
+    source: input.source,
+    note: input.note || '',
+  };
+
+  await db.runAsync(
+    `INSERT OR REPLACE INTO weight_logs (
+      id, date, measured_at, weight_kg, body_fat_pct, bmi,
+      fat_free_mass_kg, skeletal_muscle_kg, water_pct, impedance_ohm,
+      bmr_kcal, source, note
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    rec.id,
+    rec.date,
+    rec.measuredAt,
+    rec.weightKg,
+    rec.bodyFatPct,
+    rec.bmi,
+    rec.fatFreeMassKg,
+    rec.skeletalMuscleKg,
+    rec.waterPct,
+    rec.impedanceOhm,
+    rec.bmrKcal,
+    rec.source,
+    rec.note
+  );
+  return rec;
+}
+
+export async function deleteWeightRecord(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM weight_logs WHERE id = ?`, id);
+}
+
+export async function loadDayTrainingModesMap(): Promise<
+  Record<string, DayTrainingMode>
+> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ date: string; mode: string }>(
+    `SELECT date, mode FROM day_training_modes`
+  );
+  const out: Record<string, DayTrainingMode> = {};
+  for (const r of rows) {
+    if (r.mode === 'workout' || r.mode === 'rest') {
+      out[r.date] = r.mode;
+    }
+  }
+  return out;
+}
+
+export async function setDayTrainingMode(
+  dateStr: string,
+  mode: DayTrainingMode
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO day_training_modes (date, mode) VALUES (?, ?)`,
+    dateStr,
+    mode
+  );
+}
+
+export async function getRecentDailyMacroTotals(
+  daysBack = 35
+): Promise<DailyMacroHistoryPoint[]> {
+  const db = await getDb();
+  const cutoff = new Date(Date.now() - daysBack * 24 * 3600 * 1000);
+  const cutoffStr = formatDateKey(cutoff);
+  const rows = await db.getAllAsync<{
+    date: string;
+    calories: number;
+    protein: number;
+    fat: number;
+    carbs: number;
+    sodium: number;
+  }>(
+    `SELECT
+       dg.date AS date,
+       COALESCE(SUM(mi.calories), 0) AS calories,
+       COALESCE(SUM(mi.protein), 0) AS protein,
+       COALESCE(SUM(mi.fat), 0) AS fat,
+       COALESCE(SUM(mi.carbs), 0) AS carbs,
+       COALESCE(SUM(mi.sodium), 0) AS sodium
+     FROM dish_groups dg
+     LEFT JOIN meal_items mi ON mi.group_id = dg.id
+     WHERE dg.date >= ?
+     GROUP BY dg.date
+     ORDER BY dg.date ASC`,
+    cutoffStr
+  );
+  return rows.map((r) => ({
+    date: r.date,
+    calories: Math.round(r.calories || 0),
+    protein: Math.round((r.protein || 0) * 10) / 10,
+    fat: Math.round((r.fat || 0) * 10) / 10,
+    carbs: Math.round((r.carbs || 0) * 10) / 10,
+    sodium: Math.round(r.sodium || 0),
+  }));
+}
+
+// ==================== API Key Backup Cipher & Full JSON Backup ====================
+
+const BACKUP_CIPHER_KEY = 'PantryDietAI_LocalVault_2026_KeySalt!#9';
+
+function encryptApiKeyForBackup(plainKey: string): string {
+  const bytes = new TextEncoder().encode(plainKey);
+  const keyBytes = new TextEncoder().encode(BACKUP_CIPHER_KEY);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const k = keyBytes[i % keyBytes.length] ^ ((i * 31 + 17) & 0xff);
+    const enc = bytes[i] ^ k;
+    hex += enc.toString(16).padStart(2, '0');
+  }
+  return `enc_v1:${hex}`;
+}
+
+function decryptApiKeyFromBackup(stored: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('enc_v1:')) {
+    return stored;
+  }
+  const hex = stored.slice('enc_v1:'.length);
+  if (hex.length % 2 !== 0) return '';
+  const bytes = new Uint8Array(hex.length / 2);
+  const keyBytes = new TextEncoder().encode(BACKUP_CIPHER_KEY);
+  for (let i = 0; i < bytes.length; i++) {
+    const encByte = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    const k = keyBytes[i % keyBytes.length] ^ ((i * 31 + 17) & 0xff);
+    bytes[i] = encByte ^ k;
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 export async function exportFullBackupJson(): Promise<void> {
   const db = await getDb();
   const goals = await loadUserGoals();
+  const bodyProfile = await loadBodyProfile();
   const providers = await loadAIProviders();
   const routing = await loadAIRouting();
   const ingredients = await listIngredients();
   const recipes = await listSavedRecipes();
+  const weightLogs = await listWeightRecords(500);
+  const dayTrainingModes = await loadDayTrainingModesMap();
+
+  // 连同所有服务商的 API Key 加密打包导出，换包导入无需重填 Key
+  const encryptedApiKeys: Record<string, string> = {};
+  for (const p of providers) {
+    const rawKey = await getProviderApiKey(p.id);
+    if (rawKey.trim()) {
+      encryptedApiKeys[p.id] = encryptApiKeyForBackup(rawKey.trim());
+    }
+  }
+
+  const allMemoRows = await db.getAllAsync<QuickMemoRow>(
+    `SELECT * FROM quick_memos ORDER BY date DESC, created_at ASC`
+  );
+  const memos = allMemoRows.map(mapMemoRow);
 
   const allGroupsRows = await db.getAllAsync<DishGroupRow>(
     `SELECT * FROM dish_groups ORDER BY date DESC, created_at ASC`
@@ -1302,14 +1672,19 @@ export async function exportFullBackupJson(): Promise<void> {
   }));
 
   const payload: FullBackupPayload = {
-    version: 3,
+    version: 5,
     exportedAt: new Date().toISOString(),
     goals,
+    bodyProfile,
     providers,
     routing,
+    encryptedApiKeys,
     ingredients,
     recipes,
     dishGroups,
+    memos,
+    weightLogs,
+    dayTrainingModes,
   };
 
   const dateTag = new Date().toISOString().slice(0, 10);
@@ -1323,7 +1698,7 @@ export async function exportFullBackupJson(): Promise<void> {
   if (canShare) {
     await Sharing.shareAsync(outFile.uri, {
       mimeType: 'application/json',
-      dialogTitle: '导出私厨食记备份文件',
+      dialogTitle: '导出私厨食记全量备份（含加密 API Key）',
       UTI: 'public.json',
     });
   } else {
@@ -1331,39 +1706,71 @@ export async function exportFullBackupJson(): Promise<void> {
   }
 }
 
-export async function importFullBackupJson(): Promise<{
-  ingredientsCount: number;
-  daysCount: number;
-} | null> {
-  const picked = await DocumentPicker.getDocumentAsync({
-    type: ['application/json', 'text/plain', '*/*'],
-    copyToCacheDirectory: true,
-  });
-
-  if (picked.canceled || !picked.assets || picked.assets.length === 0) {
-    return null;
+export async function readAndValidateBackupFromUri(
+  rawUri: string
+): Promise<FullBackupPayload> {
+  // 处理 iOS 外部打开传入的中文或特殊字符编码 file:// 路径
+  let normalizedUri = rawUri;
+  if (rawUri.startsWith('file://')) {
+    try {
+      normalizedUri = decodeURI(rawUri);
+    } catch {
+      normalizedUri = rawUri;
+    }
+  }
+  let content = '';
+  try {
+    const file = new File(normalizedUri);
+    content = await file.text();
+  } catch {
+    const fallbackFile = new File(rawUri);
+    content = await fallbackFile.text();
   }
 
-  const asset = picked.assets[0];
-  const file = new File(asset.uri);
-  const content = await file.text();
   const parsed = JSON.parse(content) as FullBackupPayload;
-
   if (
     !parsed ||
     !Array.isArray(parsed.ingredients) ||
     !Array.isArray(parsed.dishGroups)
   ) {
-    throw new Error('所选文件不是有效的私厨食记 JSON 备份文件');
+    throw new Error('该 JSON 文件不是私厨食记的有效备份格式');
   }
+  return parsed;
+}
 
+export interface BackupRestoreResult {
+  ingredientsCount: number;
+  daysCount: number;
+  keysRestoredCount: number;
+  memosCount: number;
+}
+
+export async function applyBackupPayload(
+  parsed: FullBackupPayload
+): Promise<BackupRestoreResult> {
   const db = await getDb();
   if (parsed.goals) await saveUserGoals(parsed.goals);
+  if (parsed.bodyProfile) {
+    await saveBodyProfile({ ...DEFAULT_BODY_PROFILE, ...parsed.bodyProfile });
+  }
   if (Array.isArray(parsed.providers) && parsed.providers.length > 0) {
     await saveAIProviders(parsed.providers);
   }
   if (parsed.routing) {
     await saveAIRouting({ ...DEFAULT_AI_ROUTING, ...parsed.routing });
+  }
+
+  let keysRestoredCount = 0;
+  if (parsed.encryptedApiKeys && typeof parsed.encryptedApiKeys === 'object') {
+    for (const [provId, encVal] of Object.entries(parsed.encryptedApiKeys)) {
+      if (typeof encVal === 'string' && encVal.trim()) {
+        const plain = decryptApiKeyFromBackup(encVal.trim());
+        if (plain) {
+          await saveProviderApiKey(provId, plain);
+          keysRestoredCount++;
+        }
+      }
+    }
   }
 
   for (const ing of parsed.ingredients) {
@@ -1415,9 +1822,61 @@ export async function importFullBackupJson(): Promise<{
     }
   }
 
+  let memosCount = 0;
+  if (Array.isArray(parsed.memos)) {
+    for (const m of parsed.memos) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO quick_memos (id, date, time_label, content, is_converted, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        m.id,
+        m.date,
+        m.timeLabel,
+        m.content,
+        m.isConverted ? 1 : 0,
+        m.createdAt,
+        m.updatedAt
+      );
+      memosCount++;
+    }
+  }
+
+  if (Array.isArray(parsed.weightLogs)) {
+    for (const w of parsed.weightLogs) {
+      await saveWeightRecord(w);
+    }
+  }
+
+  if (
+    parsed.dayTrainingModes &&
+    typeof parsed.dayTrainingModes === 'object'
+  ) {
+    for (const [dt, md] of Object.entries(parsed.dayTrainingModes)) {
+      if (md === 'workout' || md === 'rest') {
+        await setDayTrainingMode(dt, md);
+      }
+    }
+  }
+
   const uniqueDays = new Set(parsed.dishGroups.map((g) => g.date));
   return {
     ingredientsCount: parsed.ingredients.length,
     daysCount: uniqueDays.size,
+    keysRestoredCount,
+    memosCount,
   };
+}
+
+export async function importFullBackupJson(): Promise<BackupRestoreResult | null> {
+  const picked = await DocumentPicker.getDocumentAsync({
+    type: ['application/json', 'text/plain', '*/*'],
+    copyToCacheDirectory: true,
+  });
+
+  if (picked.canceled || !picked.assets || picked.assets.length === 0) {
+    return null;
+  }
+
+  const asset = picked.assets[0];
+  const parsed = await readAndValidateBackupFromUri(asset.uri);
+  return applyBackupPayload(parsed);
 }

@@ -42,13 +42,19 @@ export function DailyLogScreen() {
     selectedDate,
     setSelectedDate,
     dayGroups,
+    dayMemos,
     monthCalories,
     goals,
+    bodyProfile,
+    weightLogs,
+    selectedDayTrainingMode,
     openAdvisor,
     refreshMonthMap,
     restoreDaySnapshotAction,
     removeDishGroupAction,
     saveRecipeAction,
+    markMemosConvertedAction,
+    setDayTrainingModeAction,
   } = useApp();
 
   const [showMonthCalendar, setShowMonthCalendar] = useState(false);
@@ -64,6 +70,16 @@ export function DailyLogScreen() {
     undefined
   );
   const [mealModalModifyMode, setMealModalModifyMode] = useState(false);
+  const [mealModalPrefill, setMealModalPrefill] = useState<string | undefined>(
+    undefined
+  );
+  const [mealModalAutoRun, setMealModalAutoRun] = useState(false);
+  const [compilingMemoIds, setCompilingMemoIds] = useState<string[]>([]);
+
+  const unconvertedMemos = useMemo(
+    () => dayMemos.filter((m) => !m.isConverted),
+    [dayMemos]
+  );
 
   // Full Dish Editor (手动增删改配料 + AI 语音修改)
   const [editorTarget, setEditorTarget] = useState<DishEditorTarget>(null);
@@ -135,8 +151,33 @@ export function DailyLogScreen() {
     isModify = false
   ) => {
     setMealModalTab(tab);
-    setMealModalType(mt || inferDefaultMealTypeByHour());
+    setMealModalType(
+      mt !== undefined
+        ? mt
+        : tab === 'pantry_pick'
+          ? inferDefaultMealTypeByHour()
+          : undefined
+    );
     setMealModalModifyMode(isModify);
+    setMealModalPrefill(undefined);
+    setMealModalAutoRun(false);
+    setCompilingMemoIds([]);
+    setMealModalVisible(true);
+  };
+
+  const openCompileMemosInDaily = () => {
+    if (unconvertedMemos.length === 0) return;
+    const lines = unconvertedMemos
+      .map((m) => `[${m.timeLabel} 记录] ${m.content}`)
+      .join('\n');
+    setMealModalTab('voice_ai');
+    setMealModalType(undefined);
+    setMealModalModifyMode(false);
+    setMealModalPrefill(
+      `以下是我今天随手记下的饮食备忘，请自动按早/午/晚/加餐归类并匹配厨房食材：\n${lines}`
+    );
+    setMealModalAutoRun(true);
+    setCompilingMemoIds(unconvertedMemos.map((m) => m.id));
     setMealModalVisible(true);
   };
 
@@ -356,6 +397,62 @@ export function DailyLogScreen() {
             />
           </View>
 
+          {/* 休息日 / 运动日 快捷档位与最新体脂秤联动状态条 */}
+          <View style={styles.dynamicStatusStrip}>
+            <View style={styles.dayModeMiniSwitch}>
+              <Pressable
+                style={[
+                  styles.dayModeMiniBtn,
+                  selectedDayTrainingMode === 'rest' &&
+                    styles.dayModeMiniBtnRest,
+                ]}
+                onPress={() => setDayTrainingModeAction(selectedDate, 'rest')}
+              >
+                <Text
+                  style={[
+                    styles.dayModeMiniText,
+                    selectedDayTrainingMode === 'rest' && {
+                      color: '#0F172A',
+                      fontWeight: '800',
+                    },
+                  ]}
+                >
+                  休息日
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.dayModeMiniBtn,
+                  selectedDayTrainingMode === 'workout' &&
+                    styles.dayModeMiniBtnWorkout,
+                ]}
+                onPress={() =>
+                  setDayTrainingModeAction(selectedDate, 'workout')
+                }
+              >
+                <Text
+                  style={[
+                    styles.dayModeMiniText,
+                    selectedDayTrainingMode === 'workout' && {
+                      color: '#FFFFFF',
+                      fontWeight: '800',
+                    },
+                  ]}
+                >
+                  🔥 运动日 (+{bodyProfile.workoutExtraKcal})
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.dynamicWeightHint} numberOfLines={1}>
+              {weightLogs[0]
+                ? `秤重 ${weightLogs[0].weightKg}kg${weightLogs[0].bodyFatPct ? ` · 脂 ${weightLogs[0].bodyFatPct}%` : ''}`
+                : bodyProfile.autoSyncGoals
+                  ? '科学动态目标已启用'
+                  : '固定手动目标'}
+            </Text>
+          </View>
+
           {/* 蛋白质 / 脂肪 / 碳水 / 钠 四宫格 */}
           <View style={styles.macroGrid}>
             <MacroMetricBox
@@ -388,6 +485,27 @@ export function DailyLogScreen() {
             />
           </View>
         </View>
+
+        {/* 当日若有尚未整理的随手备忘，提供一键 AI 汇总记餐快捷条 */}
+        {unconvertedMemos.length > 0 && (
+          <Pressable
+            style={styles.memoCompileBanner}
+            onPress={openCompileMemosInDaily}
+          >
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={styles.memoCompileTitle}>
+                今日有 {unconvertedMemos.length} 条随手备忘待整理
+              </Text>
+              <Text style={styles.memoCompilePreview} numberOfLines={1}>
+                最新：{unconvertedMemos[unconvertedMemos.length - 1].content}
+              </Text>
+            </View>
+            <View style={styles.memoCompileActionPill}>
+              <Ionicons name="sparkles" size={13} color="#FFFFFF" />
+              <Text style={styles.memoCompileActionText}>一键汇总记餐</Text>
+            </View>
+          </Pressable>
+        )}
 
         {/* 按早 / 午 / 晚 / 加餐展示记录 */}
         {MEAL_ORDER.map((mt) => {
@@ -577,8 +695,8 @@ export function DailyLogScreen() {
           style={styles.dockVoiceBtn}
           onPress={() => openAddMeal('voice_ai')}
         >
-          <Ionicons name="mic" size={20} color="#FFFFFF" />
-          <Text style={styles.dockVoiceText}>语音一句话记餐</Text>
+          <Ionicons name="sparkles" size={19} color="#FFFFFF" />
+          <Text style={styles.dockVoiceText}>语音 / 截图随心记</Text>
         </Pressable>
         <Pressable
           style={styles.dockPickBtn}
@@ -595,6 +713,14 @@ export function DailyLogScreen() {
         initialTab={mealModalTab}
         initialMealType={mealModalType}
         initialModifyMode={mealModalModifyMode}
+        initialPrefillText={mealModalPrefill}
+        autoRunOnOpen={mealModalAutoRun}
+        onConfirmedSuccess={async () => {
+          if (compilingMemoIds.length > 0) {
+            await markMemosConvertedAction(compilingMemoIds, true);
+            setCompilingMemoIds([]);
+          }
+        }}
         onAppliedMutations={showMutationUndoBanner}
         onClose={() => setMealModalVisible(false)}
       />
@@ -892,6 +1018,41 @@ const styles = StyleSheet.create({
     borderColor: '#E2E8F0',
     gap: 12,
   },
+  memoCompileBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: '#F0FDF4',
+    borderRadius: 15,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  memoCompileTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#14532D',
+  },
+  memoCompilePreview: {
+    fontSize: 12,
+    color: '#15803D',
+  },
+  memoCompileActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#16A34A',
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  memoCompileActionText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
   summaryTopRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -947,6 +1108,39 @@ const styles = StyleSheet.create({
   progressFill: {
     height: '100%',
     borderRadius: 4,
+  },
+  dynamicStatusStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  dayModeMiniSwitch: {
+    flexDirection: 'row',
+    backgroundColor: '#F1F5F9',
+    borderRadius: 9,
+    padding: 2,
+  },
+  dayModeMiniBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 7,
+  },
+  dayModeMiniBtnRest: {
+    backgroundColor: '#FFFFFF',
+  },
+  dayModeMiniBtnWorkout: {
+    backgroundColor: '#EA580C',
+  },
+  dayModeMiniText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#64748B',
+  },
+  dynamicWeightHint: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#15803D',
   },
   macroGrid: {
     flexDirection: 'row',

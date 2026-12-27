@@ -3,60 +3,82 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
 } from 'react';
 import {
   AddDishGroupInput,
   addDishGroupsBatch,
+  addQuickMemo,
   applyDayMealMutations,
   clearLocalUsageLogs,
   deleteDishGroup,
   deleteIngredient,
   deleteMealItem,
+  deleteQuickMemo,
   deleteSavedRecipe,
+  deleteWeightRecord,
   emptyAllTrash,
   getDishGroupsByDate,
   getLocalUsageSummary,
   getMonthCalorieMap,
+  getRecentDailyMacroTotals,
   hardDeleteTrashedEntry,
   listIngredients,
+  listQuickMemosByDate,
   listSavedRecipes,
   listTrashedItems,
+  listWeightRecords,
   loadAIProviders,
   loadAIRouting,
+  loadBodyProfile,
+  loadDayTrainingModesMap,
   loadUserGoals,
+  markQuickMemosConverted,
   replaceDayDishGroupsSnapshot,
   restoreIngredientExact,
   restoreRecipeExact,
   restoreTrashedEntry,
   saveAIProviders,
   saveAIRouting,
+  saveBodyProfile,
   saveIngredient,
   saveIngredientsBatch,
   saveRecipeTemplate,
   saveUserGoals,
+  saveWeightRecord,
+  setDayTrainingMode,
   toggleIngredientPin,
   updateDishGroupFull,
   UpdateDishGroupFullPayload,
   updateMealItemGrams,
+  updateQuickMemoContent,
 } from '../db/database';
 import {
   DEFAULT_AI_PROVIDERS,
   DEFAULT_AI_ROUTING,
+  DEFAULT_BODY_PROFILE,
   DEFAULT_USER_GOALS,
 } from '../db/seedData';
 import {
   AIProviderConfig,
   AIRoutingConfig,
+  BodyProfile,
+  BodyWeightRecord,
   ChatContextScope,
+  DailyMacroHistoryPoint,
   DayMealMutationOp,
+  DayTrainingMode,
   DishGroup,
+  DynamicGoalComputation,
   Ingredient,
   LocalUsageSummary,
+  QuickMemoItem,
   SavedRecipe,
   TrashedItem,
   UserGoals,
 } from '../types/models';
+import { computeDynamicDailyGoals } from '../utils/bodyMetrics';
 import { formatDateKey, parseDateKey } from '../utils/nutrition';
 
 const EMPTY_USAGE: LocalUsageSummary = {
@@ -78,8 +100,17 @@ interface AppContextValue {
   recipes: SavedRecipe[];
   trashedItems: TrashedItem[];
   dayGroups: DishGroup[];
+  dayMemos: QuickMemoItem[];
   monthCalories: Record<string, number>;
+  /** 当前生效的每日目标（开启自动动态目标时为科学公式+休息/运动日实时计算值） */
   goals: UserGoals;
+  manualGoals: UserGoals;
+  bodyProfile: BodyProfile;
+  weightLogs: BodyWeightRecord[];
+  dietHistory: DailyMacroHistoryPoint[];
+  dayTrainingModes: Record<string, DayTrainingMode>;
+  selectedDayTrainingMode: DayTrainingMode;
+  dynamicGoalInfo: DynamicGoalComputation;
   providers: AIProviderConfig[];
   routing: AIRoutingConfig;
   usageSummary: LocalUsageSummary;
@@ -145,7 +176,30 @@ interface AppContextValue {
   removeMealItemAction: (itemId: string) => Promise<void>;
   removeDishGroupAction: (groupId: string) => Promise<void>;
 
-  updateGoalsAction: (goals: UserGoals) => Promise<void>;
+  addQuickMemoAction: (content: string) => Promise<QuickMemoItem>;
+  editQuickMemoAction: (id: string, content: string) => Promise<void>;
+  markMemosConvertedAction: (
+    ids: string[],
+    isConverted: boolean
+  ) => Promise<void>;
+  removeQuickMemoAction: (id: string) => Promise<void>;
+
+  updateGoalsAction: (
+    goals: UserGoals,
+    disableAutoSync?: boolean
+  ) => Promise<void>;
+  updateBodyProfileAction: (profile: BodyProfile) => Promise<void>;
+  addWeightRecordAction: (
+    input: Omit<BodyWeightRecord, 'id' | 'measuredAt'> & {
+      id?: string;
+      measuredAt?: string;
+    }
+  ) => Promise<BodyWeightRecord>;
+  removeWeightRecordAction: (id: string) => Promise<void>;
+  setDayTrainingModeAction: (
+    dateStr: string,
+    mode: DayTrainingMode
+  ) => Promise<void>;
   updateProvidersAction: (providers: AIProviderConfig[]) => Promise<void>;
   updateRoutingAction: (routing: AIRoutingConfig) => Promise<void>;
 }
@@ -161,10 +215,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [recipes, setRecipes] = useState<SavedRecipe[]>([]);
   const [trashedItems, setTrashedItems] = useState<TrashedItem[]>([]);
   const [dayGroups, setDayGroups] = useState<DishGroup[]>([]);
+  const [dayMemos, setDayMemos] = useState<QuickMemoItem[]>([]);
   const [monthCalories, setMonthCalories] = useState<Record<string, number>>(
     {}
   );
-  const [goals, setGoals] = useState<UserGoals>(DEFAULT_USER_GOALS);
+  const [manualGoals, setManualGoals] =
+    useState<UserGoals>(DEFAULT_USER_GOALS);
+  const [bodyProfile, setBodyProfile] =
+    useState<BodyProfile>(DEFAULT_BODY_PROFILE);
+  const [weightLogs, setWeightLogs] = useState<BodyWeightRecord[]>([]);
+  const [dietHistory, setDietHistory] = useState<DailyMacroHistoryPoint[]>([]);
+  const [dayTrainingModes, setDayTrainingModes] = useState<
+    Record<string, DayTrainingMode>
+  >({});
   const [providers, setProviders] =
     useState<AIProviderConfig[]>(DEFAULT_AI_PROVIDERS);
   const [routing, setRouting] = useState<AIRoutingConfig>(DEFAULT_AI_ROUTING);
@@ -198,16 +261,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshDayAndPantry = useCallback(
     async (dateStr: string) => {
-      const [ings, recs, trs, grps] = await Promise.all([
+      const [ings, recs, trs, grps, mems, dHist] = await Promise.all([
         listIngredients(),
         listSavedRecipes(),
         listTrashedItems(),
         getDishGroupsByDate(dateStr),
+        listQuickMemosByDate(dateStr),
+        getRecentDailyMacroTotals(35),
       ]);
       setIngredients(ings);
       setRecipes(recs);
       setTrashedItems(trs);
       setDayGroups(grps);
+      setDayMemos(mems);
+      setDietHistory(dHist);
       const d = parseDateKey(dateStr);
       await refreshMonthMap(d.getFullYear(), d.getMonth());
     },
@@ -215,16 +282,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshAll = useCallback(async () => {
-    const [g, p, r, u] = await Promise.all([
+    const [g, bp, p, r, u, wLogs, tModes] = await Promise.all([
       loadUserGoals(),
+      loadBodyProfile(),
       loadAIProviders(),
       loadAIRouting(),
       getLocalUsageSummary(),
+      listWeightRecords(120),
+      loadDayTrainingModesMap(),
     ]);
-    setGoals(g);
+    setManualGoals(g);
+    setBodyProfile(bp);
     setProviders(p);
     setRouting(r);
     setUsageSummary(u);
+    setWeightLogs(wLogs);
+    setDayTrainingModes(tModes);
     await refreshDayAndPantry(selectedDate);
   }, [refreshDayAndPantry, selectedDate]);
 
@@ -244,12 +317,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     (async () => {
       const d = parseDateKey(selectedDate);
-      const [grps, map] = await Promise.all([
+      const [grps, mems, map] = await Promise.all([
         getDishGroupsByDate(selectedDate),
+        listQuickMemosByDate(selectedDate),
         getMonthCalorieMap(d.getFullYear(), d.getMonth()),
       ]);
       if (!cancelled) {
         setDayGroups(grps);
+        setDayMemos(mems);
         setMonthCalories(map);
       }
     })();
@@ -428,10 +503,101 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshDayAndPantry, selectedDate]
   );
 
-  const updateGoalsAction = useCallback(async (newGoals: UserGoals) => {
-    await saveUserGoals(newGoals);
-    setGoals(newGoals);
+  const addQuickMemoAction = useCallback(
+    async (content: string) => {
+      const created = await addQuickMemo(selectedDate, content);
+      setDayMemos(await listQuickMemosByDate(selectedDate));
+      return created;
+    },
+    [selectedDate]
+  );
+
+  const editQuickMemoAction = useCallback(
+    async (id: string, content: string) => {
+      await updateQuickMemoContent(id, content);
+      setDayMemos(await listQuickMemosByDate(selectedDate));
+    },
+    [selectedDate]
+  );
+
+  const markMemosConvertedAction = useCallback(
+    async (ids: string[], isConverted: boolean) => {
+      await markQuickMemosConverted(ids, isConverted);
+      setDayMemos(await listQuickMemosByDate(selectedDate));
+    },
+    [selectedDate]
+  );
+
+  const removeQuickMemoAction = useCallback(
+    async (id: string) => {
+      await deleteQuickMemo(id);
+      setDayMemos(await listQuickMemosByDate(selectedDate));
+    },
+    [selectedDate]
+  );
+
+  const updateGoalsAction = useCallback(
+    async (newGoals: UserGoals, disableAutoSync = false) => {
+      await saveUserGoals(newGoals);
+      setManualGoals(newGoals);
+      if (disableAutoSync) {
+        const nextProfile = { ...bodyProfile, autoSyncGoals: false };
+        await saveBodyProfile(nextProfile);
+        setBodyProfile(nextProfile);
+      }
+    },
+    [bodyProfile]
+  );
+
+  const updateBodyProfileAction = useCallback(async (next: BodyProfile) => {
+    await saveBodyProfile(next);
+    setBodyProfile(next);
   }, []);
+
+  const addWeightRecordAction = useCallback(
+    async (
+      input: Omit<BodyWeightRecord, 'id' | 'measuredAt'> & {
+        id?: string;
+        measuredAt?: string;
+      }
+    ) => {
+      const saved = await saveWeightRecord(input);
+      setWeightLogs(await listWeightRecords(120));
+      return saved;
+    },
+    []
+  );
+
+  const removeWeightRecordAction = useCallback(async (id: string) => {
+    await deleteWeightRecord(id);
+    setWeightLogs(await listWeightRecords(120));
+  }, []);
+
+  const setDayTrainingModeAction = useCallback(
+    async (dateStr: string, mode: DayTrainingMode) => {
+      await setDayTrainingMode(dateStr, mode);
+      setDayTrainingModes((prev) => ({ ...prev, [dateStr]: mode }));
+    },
+    []
+  );
+
+  const selectedDayTrainingMode: DayTrainingMode =
+    dayTrainingModes[selectedDate] || 'rest';
+
+  const dynamicGoalInfo = useMemo(
+    () =>
+      computeDynamicDailyGoals({
+        profile: bodyProfile,
+        latestWeight: weightLogs[0] || null,
+        trainingMode: selectedDayTrainingMode,
+        currentSodiumGoal: manualGoals.dailySodium,
+      }),
+    [bodyProfile, weightLogs, selectedDayTrainingMode, manualGoals.dailySodium]
+  );
+
+  const effectiveGoals: UserGoals = bodyProfile.autoSyncGoals
+    ? dynamicGoalInfo.goals
+    : manualGoals;
 
   const updateProvidersAction = useCallback(
     async (newProviders: AIProviderConfig[]) => {
@@ -468,8 +634,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         recipes,
         trashedItems,
         dayGroups,
+        dayMemos,
         monthCalories,
-        goals,
+        goals: effectiveGoals,
+        manualGoals,
+        bodyProfile,
+        weightLogs,
+        dietHistory,
+        dayTrainingModes,
+        selectedDayTrainingMode,
+        dynamicGoalInfo,
         providers,
         routing,
         usageSummary,
@@ -499,7 +673,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         changeMealItemGramsAction,
         removeMealItemAction,
         removeDishGroupAction,
+        addQuickMemoAction,
+        editQuickMemoAction,
+        markMemosConvertedAction,
+        removeQuickMemoAction,
         updateGoalsAction,
+        updateBodyProfileAction,
+        addWeightRecordAction,
+        removeWeightRecordAction,
+        setDayTrainingModeAction,
         updateProvidersAction,
         updateRoutingAction,
       }}

@@ -1,8 +1,11 @@
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import React, { useMemo, useState } from 'react';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Pressable,
   StyleSheet,
   Switch,
@@ -39,12 +42,51 @@ import {
 import { VoiceRecordButton } from './VoiceRecordButton';
 
 type LoggerTab = 'voice_ai' | 'pantry_pick' | 'recipes';
+type MealTargetMode = 'auto' | MealType;
+
+const SHORT_MEAL_LABELS: Record<MealType, string> = {
+  breakfast: '早',
+  lunch: '午',
+  dinner: '晚',
+  snack: '加',
+};
+
+async function compressMealImage(
+  asset: ImagePicker.ImagePickerAsset
+): Promise<{ uri: string; base64: string } | null> {
+  try {
+    const ctx = ImageManipulator.manipulate(asset.uri);
+    if (asset.width && asset.width > 1120) {
+      ctx.resize({ width: 1120 });
+    }
+    const rendered = await ctx.renderAsync();
+    const saved = await rendered.saveAsync({
+      compress: 0.62,
+      format: SaveFormat.JPEG,
+      base64: true,
+    });
+    if (saved.base64) {
+      return { uri: saved.uri, base64: saved.base64 };
+    }
+  } catch {
+    if (asset.base64) {
+      return { uri: asset.uri, base64: asset.base64 };
+    }
+  }
+  return null;
+}
 
 interface AddMealModalProps {
   visible: boolean;
   initialTab?: LoggerTab;
+  /** 若未指定且处于 voice_ai 模式，默认启用 'auto' 随心记（自动识别早/午/晚/加餐） */
   initialMealType?: MealType;
   initialModifyMode?: boolean;
+  /** 从随手备忘录传入的一键汇总文本 */
+  initialPrefillText?: string;
+  /** 打开弹窗时自动触发 AI 解析 */
+  autoRunOnOpen?: boolean;
+  onConfirmedSuccess?: () => void | Promise<void>;
   onAppliedMutations?: (snapshotBefore: DishGroup[], summary: string) => void;
   onClose: () => void;
 }
@@ -54,6 +96,9 @@ export function AddMealModal({
   initialTab = 'voice_ai',
   initialMealType,
   initialModifyMode = false,
+  initialPrefillText,
+  autoRunOnOpen = false,
+  onConfirmedSuccess,
   onAppliedMutations,
   onClose,
 }: AddMealModalProps) {
@@ -72,13 +117,20 @@ export function AddMealModal({
   } = useApp();
 
   const [tab, setTab] = useState<LoggerTab>(initialTab);
-  const [mealType, setMealType] = useState<MealType>(
-    initialMealType || inferDefaultMealTypeByHour()
+  const [mealTarget, setMealTarget] = useState<MealTargetMode>(
+    initialMealType
+      ? initialMealType
+      : initialTab === 'voice_ai' && !initialModifyMode
+        ? 'auto'
+        : inferDefaultMealTypeByHour()
   );
   const [modifyMode, setModifyMode] = useState(initialModifyMode);
 
   const [nlText, setNlText] = useState('');
+  const [photos, setPhotos] = useState<{ uri: string; base64: string }[]>([]);
+  const [compressing, setCompressing] = useState(false);
   const [parsing, setParsing] = useState(false);
+  const [autoRunTicket, setAutoRunTicket] = useState(0);
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [draftGroups, setDraftGroups] = useState<DraftDishGroup[]>([]);
   const [draftMutations, setDraftMutations] = useState<
@@ -105,10 +157,24 @@ export function AddMealModal({
   if (visible !== prevVisible) {
     setPrevVisible(visible);
     if (visible) {
+      const prefill = (initialPrefillText || '').trim();
+      const shouldAutoRun = Boolean(autoRunOnOpen && prefill.length > 0);
       setTab(initialTab);
-      setMealType(initialMealType || inferDefaultMealTypeByHour());
+      setMealTarget(
+        initialMealType
+          ? initialMealType
+          : initialTab === 'voice_ai' && !initialModifyMode
+            ? 'auto'
+            : inferDefaultMealTypeByHour()
+      );
       setModifyMode(initialModifyMode);
-      setNlText('');
+      setNlText(prefill);
+      setPhotos([]);
+      setCompressing(false);
+      setParsing(shouldAutoRun);
+      if (shouldAutoRun) {
+        setAutoRunTicket((t) => t + 1);
+      }
       setAiNote(null);
       setDraftGroups([]);
       setDraftMutations([]);
@@ -122,6 +188,68 @@ export function AddMealModal({
       setAlsoSaveAsRecipe(false);
     }
   }
+
+  const singleFallbackMeal: MealType =
+    mealTarget === 'auto' ? inferDefaultMealTypeByHour() : mealTarget;
+
+  // 打开时若带了 autoRunOnOpen（如随手备忘录一键整理），自动发起 AI 解析
+  useEffect(() => {
+    if (!visible || autoRunTicket === 0) return;
+    const text = (initialPrefillText || '').trim();
+    if (!text) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await parseMealFromNaturalLanguageAsync({
+          userInput: text,
+          imagesBase64: [],
+          defaultMealType: inferDefaultMealTypeByHour(),
+          autoClassifyMeals: true,
+          existingDayGroups: dayGroups,
+          forceModifyMode: false,
+          pantryIngredients: ingredients,
+          savedRecipes: recipes,
+          providers,
+          routing,
+        });
+        if (cancelled) return;
+        setAiNote(res.summaryNote || null);
+        if (
+          res.intent === 'modify' &&
+          res.mutations &&
+          res.mutations.length > 0
+        ) {
+          setDraftMutations(
+            res.mutations.map((op) => ({
+              id: generateId('mut'),
+              selected: true,
+              op,
+            }))
+          );
+        } else {
+          setDraftGroups(res.groups);
+        }
+        refreshUsageSummary();
+      } catch (err: any) {
+        if (!cancelled) {
+          Alert.alert(
+            'AI 汇总解析失败',
+            err?.message || '请检查设置页中的 API Key'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setParsing(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunTicket]);
 
   const filteredIngredients = useMemo(() => {
     return ingredients.filter((ing) => {
@@ -151,9 +279,70 @@ export function AddMealModal({
       .slice(0, 18);
   }, [ingredients, draftAddSearch]);
 
+  const handlePickScreenshots = async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('需要相册权限', '请在系统设置中允许访问相册以选择截图或照片');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: Math.max(1, 6 - photos.length),
+        quality: 0.85,
+      });
+      if (res.canceled || !res.assets?.length) return;
+      setCompressing(true);
+      try {
+        const compressed: { uri: string; base64: string }[] = [];
+        for (const asset of res.assets) {
+          const item = await compressMealImage(asset);
+          if (item) compressed.push(item);
+        }
+        setPhotos((prev) => [...prev, ...compressed].slice(0, 6));
+      } finally {
+        setCompressing(false);
+      }
+    } catch (err: any) {
+      Alert.alert('读取图片失败', err?.message || '请重试');
+    }
+  };
+
+  const handleTakeMealPhoto = async () => {
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('需要相机权限', '请在系统设置中允许相机权限以拍照记餐');
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.85,
+      });
+      if (res.canceled || !res.assets?.length) return;
+      setCompressing(true);
+      try {
+        const item = await compressMealImage(res.assets[0]);
+        if (item) {
+          setPhotos((prev) => [...prev, item].slice(0, 6));
+        }
+      } finally {
+        setCompressing(false);
+      }
+    } catch (err: any) {
+      Alert.alert('拍照失败', err?.message || '请重试');
+    }
+  };
+
   const runAIParse = async (explicitInput?: string) => {
     const text = (explicitInput !== undefined ? explicitInput : nlText).trim();
-    if (!text) return;
+    if (!text && photos.length === 0) return;
+
+    const isAutoMeal = mealTarget === 'auto';
+    const fallbackMt: MealType = isAutoMeal
+      ? inferDefaultMealTypeByHour()
+      : mealTarget;
 
     setParsing(true);
     setDraftGroups([]);
@@ -161,7 +350,9 @@ export function AddMealModal({
     try {
       const res = await parseMealFromNaturalLanguageAsync({
         userInput: text,
-        defaultMealType: mealType,
+        imagesBase64: photos.map((p) => p.base64),
+        defaultMealType: fallbackMt,
+        autoClassifyMeals: isAutoMeal,
         existingDayGroups: dayGroups,
         forceModifyMode: modifyMode,
         pantryIngredients: ingredients,
@@ -169,10 +360,13 @@ export function AddMealModal({
         providers,
         routing,
       });
-      if (res.mealType) setMealType(res.mealType);
       setAiNote(res.summaryNote || null);
 
-      if (res.intent === 'modify' && res.mutations && res.mutations.length > 0) {
+      if (
+        res.intent === 'modify' &&
+        res.mutations &&
+        res.mutations.length > 0
+      ) {
         setDraftMutations(
           res.mutations.map((op) => ({
             id: generateId('mut'),
@@ -181,7 +375,14 @@ export function AddMealModal({
           }))
         );
       } else {
-        setDraftGroups(res.groups);
+        // 若用户顶部明确锁定了某一餐（而非“随心记”），尊重顶部选定的餐次（也可在下方单道菜随时改）
+        const normalizedGroups = isAutoMeal
+          ? res.groups
+          : res.groups.map((g) => ({
+              ...g,
+              mealType: g.mealType || fallbackMt,
+            }));
+        setDraftGroups(normalizedGroups);
       }
       refreshUsageSummary();
     } catch (err: any) {
@@ -199,11 +400,22 @@ export function AddMealModal({
 
     const snapshotBefore: DishGroup[] = JSON.parse(JSON.stringify(dayGroups));
     await applyDayMutationsAction(selectedDate, selectedOps);
+    await onConfirmedSuccess?.();
     onAppliedMutations?.(
       snapshotBefore,
-      `已按语音完成 ${selectedOps.length} 项餐食修改`
+      `已按指令完成 ${selectedOps.length} 项餐食修改`
     );
     onClose();
+  };
+
+  const updateDraftGroupMealType = (groupId: string, mt: MealType) => {
+    setDraftGroups((prev) =>
+      prev.map((grp) => (grp.id === groupId ? { ...grp, mealType: mt } : grp))
+    );
+  };
+
+  const removeDraftGroup = (groupId: string) => {
+    setDraftGroups((prev) => prev.filter((grp) => grp.id !== groupId));
   };
 
   const updateDraftItemGrams = (
@@ -331,7 +543,7 @@ export function AddMealModal({
       if (finalItems.length > 0) {
         batch.push({
           date: selectedDate,
-          mealType,
+          mealType: grp.mealType || singleFallbackMeal,
           name: grp.name,
           isSingleItem: finalItems.length === 1 && grp.isSingleItem,
           note: grp.note,
@@ -341,6 +553,7 @@ export function AddMealModal({
     }
 
     await addMealGroupsAction(batch);
+    await onConfirmedSuccess?.();
     onClose();
   };
 
@@ -393,7 +606,7 @@ export function AddMealModal({
       await addMealGroupsAction([
         {
           date: selectedDate,
-          mealType,
+          mealType: singleFallbackMeal,
           name: dishName,
           isSingleItem: false,
           items: itemsPayload,
@@ -410,7 +623,7 @@ export function AddMealModal({
     } else {
       const batch: AddDishGroupInput[] = valid.map((v) => ({
         date: selectedDate,
-        mealType,
+        mealType: singleFallbackMeal,
         name: v.ing.name,
         isSingleItem: true,
         items: [
@@ -439,6 +652,7 @@ export function AddMealModal({
     setDraftGroups([
       {
         id: generateId('rec_dft'),
+        mealType: singleFallbackMeal,
         name: rec.name,
         isSingleItem: false,
         note: rec.note,
@@ -458,13 +672,19 @@ export function AddMealModal({
       },
     ]);
     setAiNote(
-      `已载入常用菜谱「${rec.name}」，可微调克数或点“+ 补加配料”后确认记入`
+      `已载入常用菜谱「${rec.name}」，可切换早/午/晚餐、微调克数或补加配料后确认记入`
     );
     setTab('voice_ai');
   };
 
-  const canParseNl = nlText.trim().length > 0 && !parsing;
+  const hasInputToParse = nlText.trim().length > 0 || photos.length > 0;
+  const canParseNl = hasInputToParse && !parsing && !compressing;
   const selectedMutationCount = draftMutations.filter((m) => m.selected).length;
+
+  const distinctDraftMeals = useMemo(() => {
+    const s = new Set(draftGroups.map((g) => g.mealType));
+    return Array.from(s);
+  }, [draftGroups]);
 
   return (
     <SwipeableSheetModal visible={visible} onClose={onClose} heightPercent={93}>
@@ -474,7 +694,7 @@ export function AddMealModal({
         </Pressable>
         <View style={{ alignItems: 'center' }}>
           <Text style={styles.headerTitle}>
-            {modifyMode ? '语音纠错修改已记餐食' : '记录与修改饮食'}
+            {modifyMode ? '语音纠错修改已记餐食' : '随心记餐 · 语音与识图'}
           </Text>
           <Text style={styles.headerDate}>
             {formatFriendlyDate(selectedDate)}
@@ -483,14 +703,44 @@ export function AddMealModal({
         <View style={{ width: 36 }} />
       </View>
 
-      {/* 餐次选择 */}
+      {/* 餐次选择（在 AI 记餐模式下首个胶囊为「随心记」，支持一口气记全天并自动分早午晚餐） */}
       <View style={styles.mealTypeBar}>
+        {tab === 'voice_ai' && !modifyMode && (
+          <Pressable
+            onPress={() => setMealTarget('auto')}
+            style={[
+              styles.mealPillAuto,
+              mealTarget === 'auto' && styles.mealPillAutoActive,
+            ]}
+          >
+            <Ionicons
+              name="sparkles"
+              size={13}
+              color={mealTarget === 'auto' ? '#FFFFFF' : '#15803D'}
+            />
+            <Text
+              style={[
+                styles.mealPillText,
+                { color: '#15803D' },
+                mealTarget === 'auto' && styles.mealPillTextActive,
+              ]}
+            >
+              随心记
+            </Text>
+          </Pressable>
+        )}
         {MEAL_ORDER.map((mt) => {
-          const active = mealType === mt;
+          const active =
+            tab === 'pantry_pick'
+              ? singleFallbackMeal === mt
+              : mealTarget === mt;
           return (
             <Pressable
               key={mt}
-              onPress={() => setMealType(mt)}
+              onPress={() => {
+                setMealTarget(mt);
+                // 若当前已有单餐草稿且不是全天混合草稿，方便一键同步
+              }}
               style={[styles.mealPill, active && styles.mealPillActive]}
             >
               <Text
@@ -513,23 +763,28 @@ export function AddMealModal({
           style={[styles.tabBtn, tab === 'voice_ai' && styles.tabBtnActive]}
         >
           <Ionicons
-            name="mic-outline"
-            size={16}
+            name="sparkles-outline"
+            size={15}
             color={tab === 'voice_ai' ? '#15803D' : '#64748B'}
           />
           <Text
             style={[styles.tabText, tab === 'voice_ai' && styles.tabTextActive]}
           >
-            语音记餐 / 改餐
+            语音/截图记餐
           </Text>
         </Pressable>
         <Pressable
-          onPress={() => setTab('pantry_pick')}
+          onPress={() => {
+            if (mealTarget === 'auto') {
+              setMealTarget(inferDefaultMealTypeByHour());
+            }
+            setTab('pantry_pick');
+          }}
           style={[styles.tabBtn, tab === 'pantry_pick' && styles.tabBtnActive]}
         >
           <Ionicons
             name="flash-outline"
-            size={16}
+            size={15}
             color={tab === 'pantry_pick' ? '#15803D' : '#64748B'}
           />
           <Text
@@ -547,7 +802,7 @@ export function AddMealModal({
         >
           <Ionicons
             name="restaurant-outline"
-            size={16}
+            size={15}
             color={tab === 'recipes' ? '#15803D' : '#64748B'}
           />
           <Text
@@ -567,14 +822,17 @@ export function AddMealModal({
           <View style={styles.voiceBox}>
             <Text style={styles.voiceGuide}>
               {modifyMode
-                ? `直接说出要怎么修改${MEAL_LABELS[mealType]}（如：“把大米改成 80 克，给西红柿炒蛋补上 15 克蚝油，删掉番茄酱”）：`
-                : '既可语音新记一顿饭，也可直接说“把刚才午餐的米改成 80 克、补上 15 克蚝油”让 AI 修改已有记录：'}
+                ? `直接说出要怎么修改${MEAL_LABELS[singleFallbackMeal]}（如：“把大米改成 80 克，给西红柿炒蛋补上 15 克蚝油”）：`
+                : mealTarget === 'auto'
+                  ? '随心记模式：支持甩一张备忘录/外卖截图，或一口气说出全天早午晚餐吃的东西，AI 会自动识别图片并分餐匹配厨房食材：'
+                  : `当前记入【${MEAL_LABELS[mealTarget]}】（支持语音、打字或上传截图/食物照片）：`}
             </Text>
+
             <VoiceRecordButton
               label={
                 modifyMode
                   ? '点击或按住说出修改内容'
-                  : '点击或按住说话（支持记新餐 & 改错漏）'
+                  : '点击或按住说话（支持一口气说全天饮食 & 改错漏）'
               }
               onTranscribed={(txt) => {
                 const combined = nlText ? `${nlText}，${txt}` : txt;
@@ -582,6 +840,56 @@ export function AddMealModal({
                 runAIParse(combined);
               }}
             />
+
+            {/* 截图 / 拍照上传栏 */}
+            <View style={styles.mediaActionRow}>
+              <Pressable
+                style={styles.mediaPickBtn}
+                onPress={handlePickScreenshots}
+                disabled={compressing || parsing}
+              >
+                <Ionicons name="images-outline" size={16} color="#15803D" />
+                <Text style={styles.mediaPickBtnText}>
+                  传备忘/外卖截图 {photos.length > 0 ? `(${photos.length})` : ''}
+                </Text>
+              </Pressable>
+              <Pressable
+                style={styles.mediaPickBtn}
+                onPress={handleTakeMealPhoto}
+                disabled={compressing || parsing}
+              >
+                <Ionicons name="camera-outline" size={16} color="#0F172A" />
+                <Text style={[styles.mediaPickBtnText, { color: '#0F172A' }]}>
+                  拍照识餐
+                </Text>
+              </Pressable>
+            </View>
+
+            {compressing && (
+              <View style={styles.compressHintRow}>
+                <ActivityIndicator size="small" color="#16A34A" />
+                <Text style={styles.compressHintText}>正在压缩图片...</Text>
+              </View>
+            )}
+
+            {photos.length > 0 && (
+              <SheetHorizontalScroll contentContainerStyle={styles.photoStrip}>
+                {photos.map((p, idx) => (
+                  <View key={`${p.uri}_${idx}`} style={styles.photoThumbWrap}>
+                    <Image source={{ uri: p.uri }} style={styles.photoThumb} />
+                    <Pressable
+                      style={styles.photoRemoveBtn}
+                      onPress={() =>
+                        setPhotos((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    >
+                      <Ionicons name="close" size={13} color="#FFFFFF" />
+                    </Pressable>
+                  </View>
+                ))}
+              </SheetHorizontalScroll>
+            )}
+
             <TextInput
               style={styles.nlInput}
               multiline
@@ -590,14 +898,14 @@ export function AddMealModal({
               placeholder={
                 modifyMode
                   ? '例如：刚才午餐的西红柿炒蛋少算了 15 克蚝油，大米不是 110 克是 80 克'
-                  : '新记：中午做了西红柿炒蛋，110克我的米，两个蛋，20克番茄酱...\n或修改：把中午的大米改成80克，西红柿炒蛋加上15克蚝油'
+                  : '可传截图，也可直接写全天饮食：\n早上喝了250ml牛奶和两个鸡蛋；中午110克我的米做西红柿炒蛋加15克蚝油；晚上吃了150克鸡胸肉...'
               }
               placeholderTextColor="#94A3B8"
             />
             <Pressable
               style={[
                 styles.parseBtn,
-                !nlText.trim() && !parsing && styles.parseBtnInactive,
+                !hasInputToParse && !parsing && styles.parseBtnInactive,
                 parsing && { opacity: 0.7 },
               ]}
               onPress={() => runAIParse()}
@@ -607,7 +915,9 @@ export function AddMealModal({
                 <View style={styles.rowCenter}>
                   <ActivityIndicator size="small" color="#FFFFFF" />
                   <Text style={styles.parseBtnText}>
-                    AI 正在理解指令并匹配厨房食材...
+                    {photos.length > 0
+                      ? 'AI 正在识图提取文字并自动分餐匹配...'
+                      : 'AI 正在自动分餐并匹配厨房食材...'}
                   </Text>
                 </View>
               ) : (
@@ -615,15 +925,17 @@ export function AddMealModal({
                   <Ionicons
                     name="sparkles"
                     size={16}
-                    color={nlText.trim() ? '#FFFFFF' : '#94A3B8'}
+                    color={hasInputToParse ? '#FFFFFF' : '#94A3B8'}
                   />
                   <Text
                     style={[
                       styles.parseBtnText,
-                      !nlText.trim() && { color: '#94A3B8' },
+                      !hasInputToParse && { color: '#94A3B8' },
                     ]}
                   >
-                    AI 智能解析（自动识别新增或修改）
+                    {photos.length > 0
+                      ? `AI 识图 + 智能分餐解析 (${photos.length} 张图)`
+                      : 'AI 智能解析（自动区分早/午/晚/改餐）'}
                   </Text>
                 </View>
               )}
@@ -694,26 +1006,65 @@ export function AddMealModal({
             </View>
           )}
 
-          {/* 识别到“新记餐食”时的草稿卡片（支持在草稿卡内手动 + 补加漏记调料！） */}
+          {/* 识别到“新记餐食”时的草稿卡片（每道菜均可单独切换 早/午/晚/加餐，并可补加配料） */}
           {draftGroups.map((grp) => {
             const isAddingHere = addingToDraftGroupId === grp.id;
+            const grpMeal = grp.mealType || singleFallbackMeal;
             return (
               <View key={grp.id} style={styles.draftCard}>
-                <View style={styles.draftHeader}>
-                  <TextInput
-                    style={styles.draftTitleInput}
-                    value={grp.name}
-                    onChangeText={(txt) =>
-                      setDraftGroups((prev) =>
-                        prev.map((g) =>
-                          g.id === grp.id ? { ...g, name: txt } : g
+                <View style={styles.draftTopBlock}>
+                  <View style={styles.draftHeader}>
+                    <TextInput
+                      style={styles.draftTitleInput}
+                      value={grp.name}
+                      onChangeText={(txt) =>
+                        setDraftGroups((prev) =>
+                          prev.map((g) =>
+                            g.id === grp.id ? { ...g, name: txt } : g
+                          )
                         )
-                      )
-                    }
-                  />
-                  <Text style={styles.draftTag}>
-                    {grp.isSingleItem ? '单品' : '菜品组合'}
-                  </Text>
+                      }
+                    />
+                    <Text style={styles.draftTag}>
+                      {grp.isSingleItem ? '单品' : '菜品组合'}
+                    </Text>
+                    <Pressable
+                      onPress={() => removeDraftGroup(grp.id)}
+                      hitSlop={8}
+                      style={{ marginLeft: 6 }}
+                    >
+                      <Ionicons name="close-circle" size={19} color="#94A3B8" />
+                    </Pressable>
+                  </View>
+
+                  {/* 单道菜复核时的餐次快捷改选条（早 / 午 / 晚 / 加） */}
+                  <View style={styles.perGroupMealRow}>
+                    <Text style={styles.perGroupMealLabel}>归属餐次：</Text>
+                    <View style={styles.perGroupMealPills}>
+                      {MEAL_ORDER.map((mt) => {
+                        const isSelected = grpMeal === mt;
+                        return (
+                          <Pressable
+                            key={mt}
+                            onPress={() => updateDraftGroupMealType(grp.id, mt)}
+                            style={[
+                              styles.miniMealChip,
+                              isSelected && styles.miniMealChipActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniMealChipText,
+                                isSelected && styles.miniMealChipTextActive,
+                              ]}
+                            >
+                              {SHORT_MEAL_LABELS[mt]}餐
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
                 </View>
 
                 {grp.items.map((it) => {
@@ -814,7 +1165,9 @@ export function AddMealModal({
                     color="#15803D"
                   />
                   <Text style={styles.addMoreToDraftText}>
-                    {isAddingHere ? '收起厨房配料列表' : '补加漏记的食材或调料（如蚝油）'}
+                    {isAddingHere
+                      ? '收起厨房配料列表'
+                      : '补加漏记的食材或调料（如蚝油）'}
                   </Text>
                 </Pressable>
 
@@ -852,7 +1205,9 @@ export function AddMealModal({
             <Pressable style={styles.confirmBtn} onPress={confirmAIDraft}>
               <Ionicons name="checkmark-circle" size={20} color="#FFFFFF" />
               <Text style={styles.confirmBtnText}>
-                确认记入{MEAL_LABELS[mealType]}
+                {distinctDraftMeals.length > 1
+                  ? `确认按早/午/晚餐分别记入（共 ${draftGroups.length} 道）`
+                  : `确认记入${MEAL_LABELS[distinctDraftMeals[0] || singleFallbackMeal]}（${draftGroups.length} 道）`}
               </Text>
             </Pressable>
           )}
@@ -1015,7 +1370,7 @@ export function AddMealModal({
                 >
                   <Ionicons name="checkmark-circle" size={20} color="#FFFFFF" />
                   <Text style={styles.confirmBtnText}>
-                    记入{MEAL_LABELS[mealType]}
+                    记入{MEAL_LABELS[singleFallbackMeal]}
                   </Text>
                 </Pressable>
               </View>
@@ -1137,10 +1492,26 @@ const styles = StyleSheet.create({
   },
   mealTypeBar: {
     flexDirection: 'row',
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingVertical: 10,
     backgroundColor: '#FFFFFF',
-    gap: 8,
+    gap: 6,
+  },
+  mealPillAuto: {
+    flex: 1.25,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  mealPillAutoActive: {
+    backgroundColor: '#0F172A',
+    borderColor: '#0F172A',
   },
   mealPill: {
     flex: 1,
@@ -1148,13 +1519,14 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     backgroundColor: '#F1F5F9',
     alignItems: 'center',
+    justifyContent: 'center',
   },
   mealPillActive: {
     backgroundColor: '#16A34A',
   },
   mealPillText: {
-    fontSize: 14,
-    fontWeight: '600',
+    fontSize: 13.5,
+    fontWeight: '700',
     color: '#475569',
   },
   mealPillTextActive: {
@@ -1183,7 +1555,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#DCFCE7',
   },
   tabText: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '600',
     color: '#64748B',
   },
@@ -1211,8 +1583,68 @@ const styles = StyleSheet.create({
     color: '#475569',
     lineHeight: 19,
   },
+  mediaActionRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  mediaPickBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 8,
+  },
+  mediaPickBtnText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#15803D',
+  },
+  compressHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  compressHintText: {
+    fontSize: 12,
+    color: '#15803D',
+  },
+  photoStrip: {
+    gap: 8,
+    paddingVertical: 2,
+  },
+  photoThumbWrap: {
+    position: 'relative',
+    width: 74,
+    height: 74,
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  photoThumb: {
+    width: '100%',
+    height: '100%',
+    resizeMode: 'cover',
+  },
+  photoRemoveBtn: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.75)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   nlInput: {
-    minHeight: 82,
+    minHeight: 84,
     backgroundColor: '#F8FAFC',
     borderRadius: 12,
     borderWidth: 1,
@@ -1263,13 +1695,16 @@ const styles = StyleSheet.create({
     borderColor: '#BBF7D0',
     gap: 10,
   },
+  draftTopBlock: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#E2E8F0',
+    paddingBottom: 9,
+    gap: 8,
+  },
   draftHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
-    paddingBottom: 8,
   },
   draftTitleInput: {
     flex: 1,
@@ -1286,6 +1721,37 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: 8,
     fontWeight: '600',
+  },
+  perGroupMealRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  perGroupMealLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#64748B',
+  },
+  perGroupMealPills: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  miniMealChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: '#F1F5F9',
+  },
+  miniMealChipActive: {
+    backgroundColor: '#16A34A',
+  },
+  miniMealChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  miniMealChipTextActive: {
+    color: '#FFFFFF',
   },
   mutRow: {
     flexDirection: 'row',
@@ -1438,7 +1904,7 @@ const styles = StyleSheet.create({
   },
   confirmBtnText: {
     color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 15.5,
     fontWeight: '700',
   },
   searchBarWrap: {
@@ -1600,7 +2066,7 @@ const styles = StyleSheet.create({
     padding: 15,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    gap: 8,
+    gap: 6,
   },
   recipeHeader: {
     flexDirection: 'row',
@@ -1608,18 +2074,18 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   recipeTitle: {
-    fontSize: 16,
+    fontSize: 15.5,
     fontWeight: '700',
     color: '#0F172A',
   },
   useRecipeBtn: {
     backgroundColor: '#DCFCE7',
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 4,
     borderRadius: 8,
   },
   useRecipeBtnText: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '700',
     color: '#15803D',
   },

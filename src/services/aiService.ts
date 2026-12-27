@@ -1218,7 +1218,9 @@ function normalizeMutationOps(
 
 export async function parseMealFromNaturalLanguageAsync(params: {
   userInput: string;
+  imagesBase64?: string[];
   defaultMealType: MealType;
+  autoClassifyMeals?: boolean;
   existingDayGroups?: DishGroup[];
   forceModifyMode?: boolean;
   pantryIngredients: Ingredient[];
@@ -1228,7 +1230,9 @@ export async function parseMealFromNaturalLanguageAsync(params: {
 }): Promise<ParsedMealDraft> {
   const {
     userInput,
+    imagesBase64 = [],
     defaultMealType,
+    autoClassifyMeals = true,
     existingDayGroups = [],
     forceModifyMode = false,
     pantryIngredients,
@@ -1271,8 +1275,10 @@ export async function parseMealFromNaturalLanguageAsync(params: {
     })),
   }));
 
-  const systemPrompt = `你是一位懂中式家常做饭的 AI 饮食记录与纠错助手。
-用户可能会用一段口语【新记录一顿饭】（intent = "add"），也可能会对【当天已经记录好的餐食进行纠错、改克数、补加漏记调料或删除】（intent = "modify"）！
+  const systemPrompt = `你是一位懂中式家常做饭的 AI 饮食记录、OCR 截图提取与纠错助手。
+用户可能会上传【备忘录截图 / 聊天记录截图 / 外卖订单 / 餐食照片】并/或用一段口语：
+- 【新记录一顿饭或一口气记录全天多顿饭】（intent = "add"）；
+- 或【对当天已记录好的餐食进行纠错、改克数、补加漏记调料或删除】（intent = "modify"）！
 
 【当天目前已记录的餐食（含真实 groupId 与 itemId）】：
 ${JSON.stringify(existingDayBrief)}
@@ -1285,29 +1291,33 @@ ${JSON.stringify(recipeCatalog)}
 
 ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优先针对上方当天已记录的餐食生成 intent="modify" 的 mutations 变更指令！' : ''}
 
-【判断规则】：
+【判断与分餐规则】：
 - **情况 A：修改/纠错当天已有记录（intent = "modify"）**
-  当当天已有记录不为空，且用户话语是在修改已有记录（例如“把午餐的米改成80克”、“刚才西红柿炒蛋少算了15克蚝油帮我加上”、“把中午的番茄酱删掉”、“点错了换成牛肉”）：
-  请输出 \`"intent": "modify"\` 以及 \`"mutations"\` 数组（严禁编造不存在的 groupId/itemId！必须引用上方当天已记录列表中的真实 \`groupId\` 或 \`itemId\`）：
-  支持的 op 格式：
+  当当天已有记录不为空，且用户明确是在修改已有记录（例如“把午餐的米改成80克”、“刚才西红柿炒蛋少算了15克蚝油帮我加上”、“把中午的番茄酱删掉”）：
+  输出 \`"intent": "modify"\` 以及 \`"mutations"\` 数组（必须引用上方当天已记录列表中的真实 \`groupId\` 或 \`itemId\`）：
   1. 改克数：\`{ "op": "update_item_grams", "itemId": "真实itemId", "newGrams": 80, "description": "午餐 · 东北大米：110g → 80g" }\`
-  2. 往已有某道菜补加漏记的配料/调料：\`{ "op": "add_item_to_group", "groupId": "真实groupId", "ingredientId": "厨房库id或null", "ingredientName": "蚝油", "grams": 15, "unitLabel": "g", "caloriesPer100": 114, "proteinPer100": 3.5, "fatPer100": 0.3, "carbsPer100": 24.3, "sodiumPer100": 4360, "description": "西红柿炒鸡蛋：补加 蚝油 15g" }\`
+  2. 往已有某道菜补加配料：\`{ "op": "add_item_to_group", "groupId": "真实groupId", "ingredientId": "厨房库id或null", "ingredientName": "蚝油", "grams": 15, "unitLabel": "g", "caloriesPer100": 114, "proteinPer100": 3.5, "fatPer100": 0.3, "carbsPer100": 24.3, "sodiumPer100": 4360, "description": "西红柿炒鸡蛋：补加 蚝油 15g" }\`
   3. 删除某单项配料：\`{ "op": "delete_item", "itemId": "真实itemId", "description": "西红柿炒鸡蛋：移除 番茄酱" }\`
   4. 删除整道菜：\`{ "op": "delete_group", "groupId": "真实groupId", "description": "删除 午餐 · 大米饭" }\`
   5. 改菜名或挪餐次：\`{ "op": "rename_group", "groupId": "真实groupId", "newName": "新菜名", "newMealType": "dinner", "description": "改名为 新菜名" }\`
   6. 同时新加一道菜/单品：\`{ "op": "add_new_group", "mealType": "lunch", "name": "拍黄瓜", "isSingleItem": true, "items": [{ "ingredientId": null, "ingredientName": "黄瓜", "grams": 150, "unitLabel": "g", "caloriesPer100": 16, "proteinPer100": 0.8, "fatPer100": 0.2, "carbsPer100": 2.9, "sodiumPer100": 4.9 }], "description": "午餐新增 拍黄瓜 150g" }\`
 
-- **情况 B：正常新记一顿饭（intent = "add"）**
-  优先匹配厨房专属食材库（填 \`matchedIngredientId\` 和 \`isFromPantry: true\`），把同一道菜的食材与调料归为一个 group，独立主食/单品设为独立 group（\`isSingleItem: true\`）。
+- **情况 B：新记一餐或全天多餐随心记（intent = "add"）**
+  1. 若附带了备忘录截图、文字截图或食物照片，请先精准提取图中的所有饮食信息，并与用户的文字说明结合去重。
+  2. **跨餐次智能分餐（极其重要）**：每个 group 都有自己独立的 \`"mealType"\` 字段（枚举值：\`"breakfast"\` | \`"lunch"\` | \`"dinner"\` | \`"snack"\`）！
+     - 若用户一口气描述了整天吃的东西（如“早饭吃了鸡蛋牛奶，中午做了西红柿炒蛋和米饭，晚饭吃了鸡胸肉，下午喝了拿铁”）或备忘录带有时间标签（如 \`[08:30]\`->breakfast，\`[12:20]\`->lunch，\`[15:30]\`->snack，\`[18:50]\`->dinner），请自动为每道菜精准分配对应的 \`mealType\`！
+     - 若${autoClassifyMeals ? '某道菜未提及餐次或时间' : '用户指定了固定餐次且话语未另指其他餐次'}，则将该 group 的 \`mealType\` 设为 \`"${defaultMealType}"\`。
+  3. 优先匹配厨房专属食材库（填 \`matchedIngredientId\` 和 \`isFromPantry: true\`），同一道菜的食材与调料归为一个 group，独立主食/单品设为独立 group（\`isSingleItem: true\`）。
 
 请严格只输出如下 JSON 格式（不要任何多余解释）：
 {
-  "intent": "add 或 modify",
+  "intent": "add",
   "mealType": "${defaultMealType}",
-  "summaryNote": "简短一句话确认",
+  "summaryNote": "简短一句话确认（如：已从截图与描述自动拆解早、午、晚三餐并匹配厨房大米）",
   "mutations": [],
   "groups": [
     {
+      "mealType": "lunch",
       "name": "西红柿炒鸡蛋",
       "isSingleItem": false,
       "note": "",
@@ -1329,15 +1339,35 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
   ]
 }`;
 
+  const hasImages = imagesBase64.length > 0;
+  const userMessageContent: any = hasImages
+    ? [
+        {
+          type: 'text',
+          text: userInput.trim()
+            ? `用户描述：「${userInput.trim()}」。请结合上传的截图/照片提取饮食记录。`
+            : '请直接提取上传的备忘录截图或餐食照片中的全部饮食内容，匹配厨房食材库并按早/午/晚/加餐拆解输出 JSON。',
+        },
+        ...imagesBase64.map((b64) => ({
+          type: 'image_url',
+          image_url: {
+            url: b64.startsWith('data:')
+              ? b64
+              : `data:image/jpeg;base64,${b64}`,
+          },
+        })),
+      ]
+    : userInput.trim();
+
   const { content: rawContent, usedFallback } = await callChatWithFallback({
     providers,
     routing,
-    primaryBinding: routing.fastParse,
-    taskType: 'fast_meal_parse',
+    primaryBinding: hasImages ? routing.vision : routing.fastParse,
+    taskType: hasImages ? 'vision_meal_parse' : 'fast_meal_parse',
     temperature: 0.12,
     messages: [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: userInput.trim() },
+      { role: 'user', content: userMessageContent },
     ],
   });
 
@@ -1345,7 +1375,7 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
   const pantryById = new Map(pantryIngredients.map((i) => [i.id, i]));
 
   const validMeals: MealType[] = ['breakfast', 'lunch', 'dinner', 'snack'];
-  const mealType: MealType = validMeals.includes(parsed?.mealType)
+  const fallbackMealType: MealType = validMeals.includes(parsed?.mealType)
     ? parsed.mealType
     : defaultMealType;
 
@@ -1363,7 +1393,7 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
     if (mutations.length > 0) {
       return {
         intent: 'modify',
-        mealType,
+        mealType: fallbackMealType,
         summaryNote: summaryNote || `已识别 ${mutations.length} 项记录修改`,
         groups: [],
         mutations,
@@ -1374,6 +1404,13 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
   const rawGroups: any[] = Array.isArray(parsed?.groups) ? parsed.groups : [];
   const groups: DraftDishGroup[] = rawGroups
     .map((g) => {
+      const grpMeal: MealType =
+        autoClassifyMeals && validMeals.includes(g?.mealType)
+          ? g.mealType
+          : validMeals.includes(g?.mealType)
+          ? g.mealType
+          : fallbackMealType;
+
       const rawItems: any[] = Array.isArray(g?.items) ? g.items : [];
       const items = rawItems.map((it) => {
         const matched = it.matchedIngredientId
@@ -1412,6 +1449,7 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
 
       return {
         id: generateId('dft_grp'),
+        mealType: grpMeal,
         name: String(g?.name || items[0]?.ingredientName || '餐食记录').trim(),
         isSingleItem:
           items.length === 1 ? Boolean(g?.isSingleItem ?? true) : false,
@@ -1423,13 +1461,13 @@ ${forceModifyMode ? '【当前处于“修改已有餐食”模式】：请优�
 
   if (groups.length === 0) {
     throw new Error(
-      'AI 未能识别出有效的食材或修改目标，请说清楚要修改哪顿饭/哪道菜以及克数'
+      'AI 未能识别出有效的食材或修改目标，请补充截图或说清楚餐食内容'
     );
   }
 
   return {
     intent: 'add',
-    mealType,
+    mealType: fallbackMealType,
     summaryNote,
     groups,
   };
@@ -1568,5 +1606,92 @@ ${JSON.stringify(pantryCatalog)}
         : '模型未返回有效内容，请尝试切换模型重试。'),
     modelUsed: modelLabel,
     mutations,
+  };
+}
+
+// ==================== 6. 语音 / 截图识别体重与体脂报告 ====================
+
+export interface ParsedBodyWeightAIResult {
+  weightKg: number;
+  bodyFatPct: number | null;
+  skeletalMuscleKg: number | null;
+  waterPct: number | null;
+  bmrKcal: number | null;
+  note: string;
+}
+
+export async function parseBodyMetricsFromMediaOrVoiceAsync(params: {
+  userInput: string;
+  imageBase64?: string | null;
+  providers: AIProviderConfig[];
+  routing: AIRoutingConfig;
+}): Promise<ParsedBodyWeightAIResult> {
+  const { userInput, imageBase64, providers, routing } = params;
+  const hasImage = Boolean(imageBase64 && imageBase64.length > 20);
+
+  const systemPrompt = `你是一位精准的体重与体脂数据提取助手。用户会通过【语音/文字】（例如“今早空腹 74.2 公斤，体脂 21.3”、“今天 148.4 斤”）或上传一张【体脂秤报告截图（如蚂蚁阿福、华为运动健康、体脂秤屏幕照片）】来记录身体数据。
+请提取并返回严格的 JSON 对象（严禁输出多余解释）：
+{
+  "weightKg": 74.2,
+  "bodyFatPct": 21.3,
+  "skeletalMuscleKg": 32.5,
+  "waterPct": 55.2,
+  "bmrKcal": 1650,
+  "note": "简短备注（如：蚂蚁阿福报告识别 / 晨起空腹称重，若将斤换算成了kg请注明）"
+}
+注意：
+1. \`weightKg\` 必须统一换算为【千克 (kg)】！如果用户说的是“148.4斤”，必须除以 2 输出 \`74.2\`！
+2. 没有提及或截图中不存在的指标（如体脂率、骨骼肌、水分率、基础代谢）一律填 \`null\`，严禁瞎猜！`;
+
+  const userContent: any = hasImage
+    ? [
+        {
+          type: 'text',
+          text: userInput.trim() || '请提取这张体脂秤/健康报告图片中的体重(kg)与体脂率等身体指标。',
+        },
+        {
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
+        },
+      ]
+    : userInput.trim();
+
+  const { content } = await callChatWithFallback({
+    providers,
+    routing,
+    primaryBinding: hasImage ? routing.vision : routing.fastParse,
+    taskType: hasImage ? 'parse_weight_vision' : 'parse_weight_voice',
+    temperature: 0.1,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userContent },
+    ],
+  });
+
+  const parsed = stripThinkingAndExtractJson(content);
+  const weightKg = round1(Number(parsed?.weightKg) * 10) / 10;
+  if (!Number.isFinite(weightKg) || weightKg < 20 || weightKg > 250) {
+    throw new Error('未能识别出有效的体重数值，请重试或直接输入公斤数');
+  }
+
+  const parseOpt = (v: any, min: number, max: number): number | null => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < min || n > max) return null;
+    return round1(n);
+  };
+
+  return {
+    weightKg: Math.round(weightKg * 100) / 100,
+    bodyFatPct: parseOpt(parsed?.bodyFatPct, 3, 65),
+    skeletalMuscleKg: parseOpt(parsed?.skeletalMuscleKg, 10, 90),
+    waterPct: parseOpt(parsed?.waterPct, 25, 85),
+    bmrKcal:
+      parsed?.bmrKcal && Number(parsed.bmrKcal) >= 800
+        ? Math.round(Number(parsed.bmrKcal))
+        : null,
+    note: String(
+      parsed?.note || (hasImage ? '截图 AI 识别录入' : '语音/文字录入')
+    ).trim(),
   };
 }

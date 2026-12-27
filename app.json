@@ -2,7 +2,8 @@
   "expo": {
     "name": "私厨食记",
     "slug": "pantry-diet-ai",
-    "version": "1.0.0",
+    "scheme": "pantrydietai",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -12,10 +13,30 @@
       "infoPlist": {
         "CFBundleDevelopmentRegion": "zh_CN",
         "CFBundleAllowMixedLocalizations": true,
-        "CFBundleLocalizations": ["zh_CN", "zh-Hans"],
-        "NSCameraUsageDescription": "用于拍摄食品包装营养成分表或新买的食材，自动识别热量与营养素",
-        "NSPhotoLibraryUsageDescription": "用于从相册选取营养成分表或食材图片进行 AI 识别",
-        "NSMicrophoneUsageDescription": "用于语音录入新买食材、一句话记录今日餐食及向 AI 营养顾问语音提问"
+        "CFBundleLocalizations": [
+          "zh_CN",
+          "zh-Hans"
+        ],
+        "LSSupportsOpeningDocumentsInPlace": false,
+        "UISupportsDocumentBrowser": false,
+        "LSApplicationQueriesSchemes": [
+          "shortcuts"
+        ],
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "私厨食记 JSON 备份文件",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.json",
+              "public.plain-text",
+              "public.text"
+            ]
+          }
+        ],
+        "NSCameraUsageDescription": "用于拍摄食品包装营养成分表、备忘截图或新买的食材，自动识别热量与营养素",
+        "NSPhotoLibraryUsageDescription": "用于从相册选取营养成分表、饮食截图或食材图片进行 AI 识别",
+        "NSMicrophoneUsageDescription": "用于语音录入新买食材、随手备忘、一句话记录今日餐食及向 AI 营养顾问语音提问"
       }
     },
     "android": {
@@ -26,7 +47,21 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [
+            {
+              "mimeType": "application/json"
+            }
+          ],
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
+        }
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -36,18 +71,25 @@
       [
         "expo-audio",
         {
-          "microphonePermission": "用于语音录入新买食材、一句话记录今日餐食及向 AI 营养顾问语音提问"
+          "microphonePermission": "用于语音录入新买食材、随手备忘、一句话记录今日餐食及向 AI 营养顾问语音提问"
         }
       ],
       [
         "expo-image-picker",
         {
-          "photosPermission": "用于从相册选取营养成分表或食材图片进行 AI 识别",
-          "cameraPermission": "用于拍摄食品包装营养成分表或新买的食材，自动识别热量与营养素"
+          "photosPermission": "用于从相册选取营养成分表、饮食截图或食材图片进行 AI 识别",
+          "cameraPermission": "用于拍摄食品包装营养成分表、备忘截图或新买的食材，自动识别热量与营养素"
         }
       ],
       "expo-sharing",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": false,
+          "bluetoothAlwaysPermission": "用于直连蚂蚁阿福联名体脂秤（AFU-WL-TZ-A1），实时读取体重与生物电阻抗并计算体脂率"
+        }
+      ]
     ]
   }
 }

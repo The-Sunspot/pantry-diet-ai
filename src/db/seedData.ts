@@ -1,6 +1,7 @@
 import {
   AIProviderConfig,
   AIRoutingConfig,
+  BodyProfile,
   Ingredient,
   SavedRecipe,
   UserGoals,
@@ -12,6 +13,23 @@ export const DEFAULT_USER_GOALS: UserGoals = {
   dailyFat: 55,
   dailyCarbs: 200,
   dailySodium: 2000,
+};
+
+export const DEFAULT_BODY_PROFILE: BodyProfile = {
+  sex: 'male',
+  age: 26,
+  heightCm: 174,
+  initialWeightKg: 75,
+  targetWeightKg: 67,
+  activityLevel: 'light',
+  weeklyLossRateKg: 0.5,
+  proteinPerKg: 1.8,
+  fatPerKg: 0.85,
+  workoutExtraKcal: 220,
+  autoSyncGoals: true,
+  calibratedRestTdeeKcal: null,
+  preferredScaleDeviceId: null,
+  appleHealthShortcutName: '私厨食记写入健康',
 };
 
 /**

@@ -57,12 +57,14 @@ function formatUsd(n: number): string {
 export function SettingsScreen() {
   const {
     goals,
+    bodyProfile,
     providers,
     routing,
     usageSummary,
     refreshUsageSummary,
     resetUsageLogsAction,
     updateGoalsAction,
+    updateBodyProfileAction,
     updateProvidersAction,
     updateRoutingAction,
     refreshAll,
@@ -349,13 +351,38 @@ export function SettingsScreen() {
   };
 
   const handleSaveGoals = async () => {
-    await updateGoalsAction({
+    const nextGoals = {
       dailyCalories: Math.max(500, Number(calText) || 1750),
       dailyProtein: Math.max(10, Number(proText) || 110),
       dailyFat: Math.max(10, Number(fatText) || 55),
       dailyCarbs: Math.max(10, Number(carbText) || 200),
       dailySodium: Math.max(300, Number(sodText) || 2000),
-    });
+    };
+    if (bodyProfile.autoSyncGoals) {
+      Alert.alert(
+        '目标模式选择',
+        '当前开启了「随体脂秤与休息/运动日自动动态算目标」。你是只想更新控钠上限（保留动态热量/碳水），还是关闭动态计算、改用上方填写的固定数值？',
+        [
+          {
+            text: '仅更新控钠 (保留动态目标)',
+            onPress: async () => {
+              await updateGoalsAction(nextGoals, false);
+              Alert.alert('已更新控钠上限', '热量与三大营养素继续跟随身体趋势自动重算');
+            },
+          },
+          {
+            text: '改用固定手动目标',
+            onPress: async () => {
+              await updateGoalsAction(nextGoals, true);
+              Alert.alert('已切为固定目标', '可在「身体趋势」页随时重新开启科学动态计算');
+            },
+          },
+          { text: '取消', style: 'cancel' },
+        ]
+      );
+      return;
+    }
+    await updateGoalsAction(nextGoals, false);
     Alert.alert('已保存', '每日热量、营养素与控钠目标已更新');
   };
 
@@ -941,10 +968,38 @@ export function SettingsScreen() {
 
         {/* ==================== 5. 每日营养与控钠参考目标 ==================== */}
         <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <Ionicons name="flame-outline" size={18} color="#16A34A" />
-            <Text style={styles.cardTitle}>每日摄入参考目标</Text>
+          <View style={styles.betweenRow}>
+            <View style={styles.cardHeaderRow}>
+              <Ionicons name="flame-outline" size={18} color="#16A34A" />
+              <Text style={styles.cardTitle}>每日摄入参考目标</Text>
+            </View>
+            <Pressable
+              style={[
+                styles.miniActionBtn,
+                !bodyProfile.autoSyncGoals && { backgroundColor: '#F1F5F9' },
+              ]}
+              onPress={() =>
+                updateBodyProfileAction({
+                  ...bodyProfile,
+                  autoSyncGoals: !bodyProfile.autoSyncGoals,
+                })
+              }
+            >
+              <Text
+                style={[
+                  styles.miniActionText,
+                  !bodyProfile.autoSyncGoals && { color: '#64748B' },
+                ]}
+              >
+                {bodyProfile.autoSyncGoals ? '✓ 动态公式同步中' : '开启科学动态目标'}
+              </Text>
+            </Pressable>
           </View>
+          <Text style={styles.backupDesc}>
+            {bodyProfile.autoSyncGoals
+              ? '当前热量、蛋白、脂肪、碳水由「身体趋势」页按你的身高年龄、最新体脂秤体重及休息日/运动日档位自动计算。'
+              : '当前使用手动固定目标；点击右上角可开启随体脂秤体重自动重算。'}
+          </Text>
 
           <View style={styles.goalGrid}>
             <View style={styles.goalCell}>
@@ -1013,7 +1068,7 @@ export function SettingsScreen() {
             <Text style={styles.cardTitle}>本地数据防丢备份与迁移</Text>
           </View>
           <Text style={styles.backupDesc}>
-            从 Expo Go 切换到 SideStore 独立安装包前，点「导出 JSON 备份」存到手机“文件”，装好新包后点「导入 JSON 恢复」即可无损迁移全部厨房食材与饮食记录。
+            导出内容已包含：加密后的全部 API Key、AI 模型路由配置、厨房食材、常用菜谱、随手备忘与饮食历史。独立安装包下支持在微信或“文件”里对 `.json` 选择「用其他应用打开 → 私厨食记」直接弹窗导入。
           </Text>
           <View style={styles.provBtnRow}>
             <Pressable
@@ -1027,7 +1082,7 @@ export function SettingsScreen() {
               }}
             >
               <Ionicons name="share-outline" size={17} color="#FFFFFF" />
-              <Text style={styles.backupExportText}>导出 JSON 备份</Text>
+              <Text style={styles.backupExportText}>导出全量 JSON（含加密 Key）</Text>
             </Pressable>
             <Pressable
               style={styles.backupImportBtn}
@@ -1036,9 +1091,11 @@ export function SettingsScreen() {
                   const res = await importFullBackupJson();
                   if (res) {
                     await refreshAll();
+                    const kMap = await loadKeysAndCatalogs();
+                    await refreshRemoteAccountBillings(kMap);
                     Alert.alert(
-                      '恢复成功',
-                      `已导入 ${res.ingredientsCount} 项食材，恢复 ${res.daysCount} 天记录`
+                      '全量恢复成功',
+                      `已恢复 ${res.ingredientsCount} 项食材、${res.daysCount} 天饮食记录、${res.memosCount} 条备忘，并自动还原 ${res.keysRestoredCount} 个加密 API Key 及模型配置`
                     );
                   }
                 } catch (e: any) {

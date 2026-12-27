@@ -49,6 +49,16 @@ export const MEAL_LABELS: Record<MealType, string> = {
 
 export const MEAL_ORDER: MealType[] = ['breakfast', 'lunch', 'dinner', 'snack'];
 
+export interface QuickMemoItem {
+  id: string;
+  date: string; // YYYY-MM-DD
+  timeLabel: string; // HH:mm
+  content: string;
+  isConverted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface MealItemRecord {
   id: string;
   groupId: string;
@@ -119,6 +129,106 @@ export interface UserGoals {
   dailyFat: number;
   dailyCarbs: number;
   dailySodium: number;
+}
+
+export type ActivityLevel = 'sedentary' | 'light' | 'moderate' | 'active';
+
+export const ACTIVITY_LEVEL_LABELS: Record<
+  ActivityLevel,
+  { title: string; subtitle: string; multiplier: number }
+> = {
+  sedentary: {
+    title: '久坐办公',
+    subtitle: '日常步数少，基本无额外运动 (×1.2)',
+    multiplier: 1.2,
+  },
+  light: {
+    title: '轻度活动',
+    subtitle: '日常通勤走动或每周运动 1-2 次 (×1.375)',
+    multiplier: 1.375,
+  },
+  moderate: {
+    title: '规律运动',
+    subtitle: '每周中等强度训练 3-5 次 (×1.55)',
+    multiplier: 1.55,
+  },
+  active: {
+    title: '高频训练',
+    subtitle: '每周高强度训练 6-7 次或体力工作 (×1.725)',
+    multiplier: 1.725,
+  },
+};
+
+export type DayTrainingMode = 'rest' | 'workout';
+
+export interface BodyProfile {
+  sex: 'male' | 'female';
+  age: number;
+  heightCm: number;
+  initialWeightKg: number;
+  targetWeightKg: number;
+  activityLevel: ActivityLevel;
+  /** 期望每周减重公斤数（0 = 维持，0.25 = 温和，0.5 = 标准，0.75 = 偏快） */
+  weeklyLossRateKg: number;
+  /** 每公斤体重蛋白质克数（默认 1.8 g/kg） */
+  proteinPerKg: number;
+  /** 每公斤体重脂肪克数（默认 0.85 g/kg） */
+  fatPerKg: number;
+  /** 运动日额外补充热量（默认 +220 kcal，主要分配给碳水，避免依赖不准的手表卡路里） */
+  workoutExtraKcal: number;
+  /** 是否开启由身体档案 + 最新体重/体脂自动动态计算每日目标 */
+  autoSyncGoals: boolean;
+  /** 自适应校准后的真实 TDEE 覆盖值（可选，由 7-14 天饮食×体重反推一键采纳） */
+  calibratedRestTdeeKcal?: number | null;
+  /** 记忆上次成功直连的阿福体脂秤蓝牙设备 ID */
+  preferredScaleDeviceId?: string | null;
+  /** 用于写回 iOS「苹果健康」的快捷指令名称 */
+  appleHealthShortcutName: string;
+}
+
+export type WeightRecordSource =
+  | 'ble_scale'
+  | 'apple_health'
+  | 'ai_vision_voice'
+  | 'manual';
+
+export interface BodyWeightRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  measuredAt: string; // ISO string
+  weightKg: number;
+  bodyFatPct: number | null;
+  bmi: number | null;
+  fatFreeMassKg: number | null;
+  skeletalMuscleKg: number | null;
+  waterPct: number | null;
+  impedanceOhm: number | null;
+  bmrKcal: number | null;
+  source: WeightRecordSource;
+  note: string;
+}
+
+export interface DailyMacroHistoryPoint {
+  date: string;
+  calories: number;
+  protein: number;
+  fat: number;
+  carbs: number;
+  sodium: number;
+}
+
+export interface DynamicGoalComputation {
+  goals: UserGoals;
+  formulaName: string;
+  bmrKcal: number;
+  restTdeeKcal: number;
+  dailyDeficitKcal: number;
+  trainingMode: DayTrainingMode;
+  workoutBonusKcal: number;
+  referenceWeightKg: number;
+  referenceBodyFatPct: number | null;
+  referenceLbmKg: number | null;
+  usedCalibratedTdee: boolean;
 }
 
 export interface RemoteModelMeta {
@@ -219,6 +329,7 @@ export interface ChatContextScope {
 
 export interface DraftDishGroup {
   id: string;
+  mealType: MealType;
   name: string;
   isSingleItem: boolean;
   note: string;
@@ -320,7 +431,7 @@ export interface BatchIngredientReviewItem extends ParsedIngredientResult {
   draftId: string;
   selected: boolean;
   isPinned: boolean;
-  existingDuplicateId?: string | null; // 若与厨房现有食材同名/重名，默认指向现有 ID 以便覆盖更新去重
+  existingDuplicateId?: string | null;
   existingDuplicateName?: string | null;
 }
 
@@ -348,9 +459,14 @@ export interface FullBackupPayload {
   version: number;
   exportedAt: string;
   goals: UserGoals;
+  bodyProfile?: BodyProfile;
   providers: AIProviderConfig[];
   routing: AIRoutingConfig;
+  encryptedApiKeys?: Record<string, string>;
   ingredients: Ingredient[];
   recipes: SavedRecipe[];
   dishGroups: DishGroup[];
+  memos?: QuickMemoItem[];
+  weightLogs?: BodyWeightRecord[];
+  dayTrainingModes?: Record<string, DayTrainingMode>;
 }
