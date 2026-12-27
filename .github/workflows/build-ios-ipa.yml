@@ -51,15 +51,13 @@ jobs:
           CI: '1'
         run: npx expo prebuild --platform ios --clean --no-install
 
-      - name: Cache CocoaPods
+      - name: Cache CocoaPods Download Cache
         uses: actions/cache@v4
         with:
-          path: |
-            ios/Pods
-            ~/Library/Caches/CocoaPods
-          key: ${{ runner.os }}-pods-${{ hashFiles('ios/Podfile.lock', 'package-lock.json') }}
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-dl-${{ hashFiles('package-lock.json') }}
           restore-keys: |
-            ${{ runner.os }}-pods-
+            ${{ runner.os }}-cocoapods-dl-
 
       - name: Install CocoaPods dependencies
         working-directory: ios
@@ -72,19 +70,28 @@ jobs:
           WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
           SCHEME="${WORKSPACE%.xcworkspace}"
           echo "Building workspace=$WORKSPACE scheme=$SCHEME"
-          xcodebuild \
-            -workspace "$WORKSPACE" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            DEVELOPMENT_TEAM="" \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            clean build 2>&1 | tee /tmp/xcodebuild.log | tail -n 150
+          XCODE_ARGS=(
+            -workspace "$WORKSPACE"
+            -scheme "$SCHEME"
+            -configuration Release
+            -sdk iphoneos
+            -destination 'generic/platform=iOS'
+            -derivedDataPath build
+            ARCHS=arm64
+            ONLY_ACTIVE_ARCH=NO
+            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_ALLOWED=NO
+            DEVELOPMENT_TEAM=""
+            COMPILER_INDEX_STORE_ENABLE=NO
+            DEBUG_INFORMATION_FORMAT=dwarf
+            SWIFT_COMPILATION_MODE=incremental
+          )
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild "${XCODE_ARGS[@]}" build 2>&1 | tee /tmp/xcodebuild.log | xcbeautify
+          else
+            xcodebuild "${XCODE_ARGS[@]}" -quiet build 2>&1 | tee /tmp/xcodebuild.log
+          fi
 
       - name: Package Payload into SideStore-ready .ipa
         run: |
