@@ -666,16 +666,16 @@ export function BodyTrendScreen() {
         {diagnostics.adaptiveTdee && (
           <View style={styles.adaptiveCard}>
             <View style={styles.betweenRow}>
-              <View style={styles.rowGap6}>
+              <View style={[styles.rowGap6, { flex: 1, flexShrink: 1 }]}>
                 <Ionicons name="analytics" size={18} color="#0284C7" />
-                <Text style={styles.adaptiveTitle}>
+                <Text style={[styles.adaptiveTitle, { flex: 1 }]}>
                   实测反推日常代谢：{diagnostics.adaptiveTdee.estimatedTdeeKcal}{' '}
                   kcal/天
                 </Text>
               </View>
               {Math.abs(diagnostics.adaptiveTdee.diffFromCurrentTdee) >= 80 && (
                 <Pressable
-                  style={styles.adoptTdeeBtn}
+                  style={[styles.adoptTdeeBtn, { flexShrink: 0 }]}
                   onPress={() =>
                     updateBodyProfileAction({
                       ...bodyProfile,
@@ -696,7 +696,7 @@ export function BodyTrendScreen() {
 
         {/* ==================== 3. 7/30天「实测体重 + 去水肿平滑趋势」折线图 ==================== */}
         <View style={styles.card}>
-          <View style={styles.betweenRow}>
+          <View style={[styles.betweenRow, { flexWrap: 'wrap' }]}>
             <View style={styles.segBar}>
               <Pressable
                 style={[
@@ -768,14 +768,19 @@ export function BodyTrendScreen() {
         {/* ==================== 4. 科学动态热量与碳水计算引擎（含休息日/运动日档位） ==================== */}
         <View style={styles.card}>
           <View style={styles.betweenRow}>
-            <View style={styles.rowGap6}>
-              <Ionicons name="flame" size={18} color="#16A34A" />
-              <Text style={styles.cardTitle}>
-                动态热量与碳水引擎 ({formatFriendlyDate(selectedDate)})
+            <View style={{ flex: 1, flexShrink: 1 }}>
+              <View style={styles.rowGap6}>
+                <Ionicons name="flame" size={18} color="#16A34A" />
+                <Text style={styles.cardTitle} numberOfLines={1}>
+                  动态热量与碳水引擎
+                </Text>
+              </View>
+              <Text style={styles.cardDateSub}>
+                {formatFriendlyDate(selectedDate)}
               </Text>
             </View>
             <Pressable
-              style={styles.editProfileChip}
+              style={[styles.editProfileChip, { flexShrink: 0 }]}
               onPress={openProfileEditor}
             >
               <Ionicons name="options-outline" size={14} color="#0F172A" />
@@ -795,12 +800,13 @@ export function BodyTrendScreen() {
             >
               <Ionicons
                 name="cafe-outline"
-                size={16}
+                size={15}
                 color={
                   selectedDayTrainingMode === 'rest' ? '#0F172A' : '#64748B'
                 }
               />
               <Text
+                numberOfLines={1}
                 style={[
                   styles.trainingOptionText,
                   selectedDayTrainingMode === 'rest' && {
@@ -809,7 +815,7 @@ export function BodyTrendScreen() {
                   },
                 ]}
               >
-                休息日（基准碳水）
+                休息日 (基准)
               </Text>
             </Pressable>
 
@@ -823,12 +829,13 @@ export function BodyTrendScreen() {
             >
               <Ionicons
                 name="barbell-outline"
-                size={16}
+                size={15}
                 color={
                   selectedDayTrainingMode === 'workout' ? '#FFFFFF' : '#64748B'
                 }
               />
               <Text
+                numberOfLines={1}
                 style={[
                   styles.trainingOptionText,
                   selectedDayTrainingMode === 'workout' && {
@@ -837,7 +844,7 @@ export function BodyTrendScreen() {
                   },
                 ]}
               >
-                运动日 (+{bodyProfile.workoutExtraKcal} kcal 高碳水)
+                运动日 (+{bodyProfile.workoutExtraKcal} kcal)
               </Text>
             </Pressable>
           </View>
@@ -845,7 +852,7 @@ export function BodyTrendScreen() {
           {/* 透明公式计算推导框 */}
           <View style={styles.formulaBox}>
             <View style={styles.betweenRow}>
-              <Text style={styles.formulaTag}>
+              <Text style={[styles.formulaTag, { flex: 1 }]}>
                 {bodyProfile.autoSyncGoals
                   ? `公式：${dynamicGoalInfo.formulaName}`
                   : '当前已切为设置页手动固定目标'}
@@ -865,15 +872,9 @@ export function BodyTrendScreen() {
             </View>
 
             <Text style={styles.formulaEquation}>
-              日常消耗 {dynamicGoalInfo.restTdeeKcal} - 减脂缺口{' '}
-              {dynamicGoalInfo.dailyDeficitKcal}
-              {dynamicGoalInfo.workoutBonusKcal > 0
-                ? ` + 运动加碳 ${dynamicGoalInfo.workoutBonusKcal}`
-                : ''}{' '}
-              ={' '}
-              <Text style={{ fontWeight: '800', color: '#15803D' }}>
-                {goals.dailyCalories} kcal
-              </Text>
+              {bodyProfile.autoSyncGoals
+                ? dynamicGoalInfo.equationText
+                : `固定手动目标：${goals.dailyCalories} kcal/天`}
             </Text>
 
             <View style={styles.goalPillsRow}>
@@ -1672,6 +1673,32 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
+    gap: 8,
+  },
+  jinWarnChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 6,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  jinWarnText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#92400E',
+    lineHeight: 16,
+  },
+  cardDateSub: {
+    fontSize: 11.5,
+    color: '#64748B',
+    marginTop: 2,
+    marginLeft: 24,
   },
   heroLabel: {
     fontSize: 12.5,

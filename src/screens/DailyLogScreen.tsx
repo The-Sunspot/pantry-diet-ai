@@ -181,13 +181,44 @@ export function DailyLogScreen() {
     setMealModalVisible(true);
   };
 
-  const handleAskDayAdvisor = () => {
+  const handleOpenGeneralChat = () => {
     openAdvisor({
-      type: 'day',
-      date: selectedDate,
-      title: `${formatFriendlyDate(selectedDate)} 全天饮食`,
-      contextMarkdown: buildDayMarkdown(selectedDate, dayGroups, goals),
+      type: 'general',
     });
+  };
+
+  const handleQuickPeriodReview = (period: 'day' | 'week' | 'month') => {
+    if (period === 'day') {
+      openAdvisor({
+        type: 'day',
+        date: selectedDate,
+        title: `复盘 ${selectedDate} 饮食`,
+        initialPrompt: `请帮我复盘 ${selectedDate}（${formatFriendlyDate(selectedDate)}）全天的饮食热量、蛋白质/碳水/脂肪比例与钠摄入量，看看有哪些菜可以优化，并给下一顿提建议。`,
+        autoSendInitialPrompt: true,
+        startNewSession: true,
+        contextMarkdown: buildDayMarkdown(selectedDate, dayGroups, goals),
+      });
+    } else if (period === 'week') {
+      openAdvisor({
+        type: 'week',
+        date: selectedDate,
+        title: '复盘本周饮食与趋势',
+        initialPrompt:
+          '请查询我最近 7 天的饮食记录与体重体脂数据，全面复盘本周的日均热量缺口、蛋白质达标情况、钠波动以及减脂趋势。',
+        autoSendInitialPrompt: true,
+        startNewSession: true,
+      });
+    } else {
+      openAdvisor({
+        type: 'month',
+        date: selectedDate,
+        title: '复盘本月减脂进度',
+        initialPrompt:
+          '请查询我最近 30 天的饮食与体重趋势数据，做一次本月减脂复盘，分析真实代谢表现并给出接下来的饮食与运动策略。',
+        autoSendInitialPrompt: true,
+        startNewSession: true,
+      });
+    }
   };
 
   const handleAskMealAdvisor = (mt: MealType) => {
@@ -195,7 +226,10 @@ export function DailyLogScreen() {
       type: 'meal',
       date: selectedDate,
       mealType: mt,
-      title: `${selectedDate} ${MEAL_LABELS[mt]}`,
+      title: `${selectedDate} ${MEAL_LABELS[mt]}点评`,
+      initialPrompt: `请帮我点评一下 ${selectedDate} 的${MEAL_LABELS[mt]}：蛋白质、碳水、脂肪和钠均衡吗？菜谱油盐酱料有没有优化空间？`,
+      autoSendInitialPrompt: true,
+      startNewSession: true,
       contextMarkdown: buildMealMarkdown(selectedDate, mt, dayGroups),
     });
   };
@@ -206,7 +240,10 @@ export function DailyLogScreen() {
       date: selectedDate,
       mealType: group.mealType,
       dishGroupId: group.id,
-      title: `${MEAL_LABELS[group.mealType]} · ${group.name}`,
+      title: `点评 ${group.name}`,
+      initialPrompt: `请点评一下这道「${group.name}」的营养与调料配比，和经典减脂做法相比有什么可以优化的地方？`,
+      autoSendInitialPrompt: true,
+      startNewSession: true,
       contextMarkdown: buildDishMarkdown(group),
     });
   };
@@ -378,10 +415,35 @@ export function DailyLogScreen() {
 
             <Pressable
               style={styles.aiDayBtn}
-              onPress={handleAskDayAdvisor}
+              onPress={handleOpenGeneralChat}
             >
-              <Ionicons name="sparkles" size={15} color="#FFFFFF" />
-              <Text style={styles.aiDayBtnText}>AI 复盘今日</Text>
+              <Ionicons name="chatbubbles" size={15} color="#FFFFFF" />
+              <Text style={styles.aiDayBtnText}>AI 聊天管家</Text>
+            </Pressable>
+          </View>
+
+          {/* 一键周期复盘快捷胶囊条 */}
+          <View style={styles.quickReviewRow}>
+            <Pressable
+              style={styles.quickReviewChip}
+              onPress={() => handleQuickPeriodReview('day')}
+            >
+              <Ionicons name="sparkles" size={12} color="#15803D" />
+              <Text style={styles.quickReviewChipText}>复盘今日</Text>
+            </Pressable>
+            <Pressable
+              style={styles.quickReviewChip}
+              onPress={() => handleQuickPeriodReview('week')}
+            >
+              <Ionicons name="calendar-outline" size={12} color="#15803D" />
+              <Text style={styles.quickReviewChipText}>复盘本周</Text>
+            </Pressable>
+            <Pressable
+              style={styles.quickReviewChip}
+              onPress={() => handleQuickPeriodReview('month')}
+            >
+              <Ionicons name="stats-chart-outline" size={12} color="#15803D" />
+              <Text style={styles.quickReviewChipText}>复盘本月</Text>
             </Pressable>
           </View>
 
@@ -514,39 +576,17 @@ export function DailyLogScreen() {
 
           return (
             <View key={mt} style={styles.mealSection}>
-              <View style={styles.mealHeader}>
-                <View style={styles.mealHeaderLeft}>
-                  <Text style={styles.mealTitle}>{MEAL_LABELS[mt]}</Text>
-                  {groups.length > 0 && (
-                    <Text style={styles.mealSubtotal}>
-                      {mealSum.calories} kcal · 钠 {mealSum.sodium}mg
-                    </Text>
-                  )}
-                </View>
+              <View style={styles.mealHeaderBlock}>
+                <View style={styles.mealHeader}>
+                  <View style={styles.mealHeaderLeft}>
+                    <Text style={styles.mealTitle}>{MEAL_LABELS[mt]}</Text>
+                    {groups.length > 0 && (
+                      <Text style={styles.mealSubtotal} numberOfLines={1}>
+                        {mealSum.calories} kcal · 钠 {mealSum.sodium}mg
+                      </Text>
+                    )}
+                  </View>
 
-                <View style={styles.mealHeaderActions}>
-                  {groups.length > 0 && (
-                    <>
-                      <Pressable
-                        style={styles.voiceModifyChip}
-                        onPress={() => openAddMeal('voice_ai', mt, true)}
-                      >
-                        <Ionicons name="mic-outline" size={13} color="#15803D" />
-                        <Text style={styles.voiceModifyChipText}>语音改</Text>
-                      </Pressable>
-                      <Pressable
-                        style={styles.askMealChip}
-                        onPress={() => handleAskMealAdvisor(mt)}
-                      >
-                        <Ionicons
-                          name="sparkles-outline"
-                          size={13}
-                          color="#0369A1"
-                        />
-                        <Text style={styles.askMealChipText}>问这顿</Text>
-                      </Pressable>
-                    </>
-                  )}
                   <Pressable
                     style={styles.addMealMiniBtn}
                     onPress={() => openAddMeal('voice_ai', mt, false)}
@@ -555,6 +595,29 @@ export function DailyLogScreen() {
                     <Text style={styles.addMealMiniText}>记录</Text>
                   </Pressable>
                 </View>
+
+                {groups.length > 0 && (
+                  <View style={styles.mealSubActionsRow}>
+                    <Pressable
+                      style={styles.voiceModifyChip}
+                      onPress={() => openAddMeal('voice_ai', mt, true)}
+                    >
+                      <Ionicons name="mic-outline" size={13} color="#15803D" />
+                      <Text style={styles.voiceModifyChipText}>语音改这顿</Text>
+                    </Pressable>
+                    <Pressable
+                      style={styles.askMealChip}
+                      onPress={() => handleAskMealAdvisor(mt)}
+                    >
+                      <Ionicons
+                        name="sparkles-outline"
+                        size={13}
+                        color="#0369A1"
+                      />
+                      <Text style={styles.askMealChipText}>AI 问这顿</Text>
+                    </Pressable>
+                  </View>
+                )}
               </View>
 
               {groups.length === 0 ? (
@@ -1099,6 +1162,27 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '700',
   },
+  quickReviewRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  quickReviewChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 10,
+  },
+  quickReviewChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#15803D',
+  },
   progressTrack: {
     height: 8,
     backgroundColor: '#F1F5F9',
@@ -1186,14 +1270,27 @@ const styles = StyleSheet.create({
     borderColor: '#E2E8F0',
     gap: 10,
   },
+  mealHeaderBlock: {
+    gap: 8,
+  },
   mealHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   mealHeaderLeft: {
+    flex: 1,
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'baseline',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  mealSubActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 8,
   },
   mealTitle: {
@@ -1267,6 +1364,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     gap: 8,
   },
   dishTitleRow: {

@@ -5,10 +5,13 @@ import * as Sharing from 'expo-sharing';
 import * as SQLite from 'expo-sqlite';
 import { Platform } from 'react-native';
 import {
+  AIChatSession,
   AIProviderConfig,
   AIRoutingConfig,
   BodyProfile,
   BodyWeightRecord,
+  ChatMessage,
+  ChatToolCallRecord,
   DailyMacroHistoryPoint,
   DayMealMutationOp,
   DayTrainingMode,
@@ -27,6 +30,10 @@ import {
   UserGoals,
   WeightRecordSource,
 } from '../types/models';
+import {
+  decryptApiKeyFromBackup,
+  encryptApiKeyForBackup,
+} from '../utils/backupCipher';
 import { computeMacrosForGrams, formatDateKey, generateId } from '../utils/nutrition';
 import {
   DEFAULT_AI_PROVIDERS,
@@ -214,6 +221,30 @@ async function migrateAndSeed(db: SQLite.SQLiteDatabase): Promise<void> {
       date TEXT PRIMARY KEY NOT NULL,
       mode TEXT NOT NULL DEFAULT 'rest'
     );
+
+    CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+      id TEXT PRIMARY KEY NOT NULL,
+      title TEXT NOT NULL,
+      preview_text TEXT NOT NULL DEFAULT '',
+      message_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON ai_chat_sessions(updated_at);
+
+    CREATE TABLE IF NOT EXISTS ai_chat_messages (
+      id TEXT PRIMARY KEY NOT NULL,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      model_used TEXT,
+      tool_calls_json TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (session_id) REFERENCES ai_chat_sessions(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON ai_chat_messages(session_id);
   `);
 
   // 为已有数据库平滑补齐回收站 deleted_at 字段
@@ -1590,38 +1621,318 @@ export async function getRecentDailyMacroTotals(
   }));
 }
 
+// ==================== AI Chat Sessions & Cross-Session Memory ====================
+
+export async function getDishGroupsInDateRange(
+  startDate: string,
+  endDate: string
+): Promise<DishGroup[]> {
+  const db = await getDb();
+  const groupRows = await db.getAllAsync<DishGroupRow>(
+    `SELECT * FROM dish_groups
+     WHERE date >= ? AND date <= ?
+     ORDER BY date ASC, created_at ASC`,
+    startDate,
+    endDate
+  );
+  if (groupRows.length === 0) return [];
+
+  const groupIds = groupRows.map((g) => g.id);
+  const placeholders = groupIds.map(() => '?').join(',');
+  const itemRows = await db.getAllAsync<MealItemRow>(
+    `SELECT * FROM meal_items WHERE group_id IN (${placeholders})`,
+    ...groupIds
+  );
+
+  const itemsByGroup = new Map<string, MealItemRecord[]>();
+  for (const ir of itemRows) {
+    const list = itemsByGroup.get(ir.group_id) || [];
+    list.push(mapMealItemRow(ir));
+    itemsByGroup.set(ir.group_id, list);
+  }
+
+  return groupRows.map((gr) => ({
+    id: gr.id,
+    date: gr.date,
+    mealType: gr.meal_type as MealType,
+    name: gr.name,
+    isSingleItem: Boolean(gr.is_single_item),
+    note: gr.note,
+    createdAt: gr.created_at,
+    items: itemsByGroup.get(gr.id) || [],
+  }));
+}
+
+export async function listQuickMemosInDateRange(
+  startDate: string,
+  endDate: string,
+  onlyUnconverted = false
+): Promise<QuickMemoItem[]> {
+  const db = await getDb();
+  const sql = onlyUnconverted
+    ? `SELECT * FROM quick_memos WHERE date >= ? AND date <= ? AND is_converted = 0 ORDER BY date ASC, created_at ASC`
+    : `SELECT * FROM quick_memos WHERE date >= ? AND date <= ? ORDER BY date ASC, created_at ASC`;
+  const rows = await db.getAllAsync<QuickMemoRow>(sql, startDate, endDate);
+  return rows.map(mapMemoRow);
+}
+
+interface ChatSessionRow {
+  id: string;
+  title: string;
+  preview_text: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ChatMessageRow {
+  id: string;
+  session_id: string;
+  role: string;
+  content: string;
+  model_used: string | null;
+  tool_calls_json: string | null;
+  created_at: string;
+}
+
+function mapChatSessionRow(r: ChatSessionRow): AIChatSession {
+  return {
+    id: r.id,
+    title: r.title,
+    previewText: r.preview_text || '',
+    messageCount: r.message_count || 0,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapChatMessageRow(r: ChatMessageRow): ChatMessage {
+  let toolCalls: ChatToolCallRecord[] | undefined;
+  if (r.tool_calls_json) {
+    try {
+      const parsed = JSON.parse(r.tool_calls_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        toolCalls = parsed;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    id: r.id,
+    sessionId: r.session_id,
+    role: r.role === 'user' ? 'user' : 'assistant',
+    content: r.content,
+    modelUsed: r.model_used || undefined,
+    toolCalls,
+    createdAt: r.created_at,
+  };
+}
+
+export async function listChatSessions(limit = 60): Promise<AIChatSession[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<ChatSessionRow>(
+    `SELECT * FROM ai_chat_sessions ORDER BY updated_at DESC LIMIT ?`,
+    limit
+  );
+  return rows.map(mapChatSessionRow);
+}
+
+export async function createChatSession(
+  initialTitle = '新对话'
+): Promise<AIChatSession> {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  const session: AIChatSession = {
+    id: generateId('chat'),
+    title: initialTitle.trim() || '新对话',
+    previewText: '',
+    messageCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await db.runAsync(
+    `INSERT INTO ai_chat_sessions (id, title, preview_text, message_count, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, ?)`,
+    session.id,
+    session.title,
+    session.previewText,
+    session.createdAt,
+    session.updatedAt
+  );
+  return session;
+}
+
+export async function renameChatSession(
+  sessionId: string,
+  newTitle: string
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE ai_chat_sessions SET title = ?, updated_at = ? WHERE id = ?`,
+    newTitle.trim() || '对话',
+    new Date().toISOString(),
+    sessionId
+  );
+}
+
+export async function deleteChatSession(sessionId: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(`DELETE FROM ai_chat_messages WHERE session_id = ?`, sessionId);
+  await db.runAsync(`DELETE FROM ai_chat_sessions WHERE id = ?`, sessionId);
+}
+
+export async function listChatMessages(
+  sessionId: string
+): Promise<ChatMessage[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<ChatMessageRow>(
+    `SELECT * FROM ai_chat_messages WHERE session_id = ? ORDER BY created_at ASC`,
+    sessionId
+  );
+  return rows.map(mapChatMessageRow);
+}
+
+export async function appendChatMessage(
+  sessionId: string,
+  input: {
+    id?: string;
+    role: 'user' | 'assistant';
+    content: string;
+    modelUsed?: string;
+    toolCalls?: ChatToolCallRecord[];
+    createdAt?: string;
+  }
+): Promise<ChatMessage> {
+  const db = await getDb();
+  const now = input.createdAt || new Date().toISOString();
+  const msg: ChatMessage = {
+    id: input.id || generateId('cmsg'),
+    sessionId,
+    role: input.role,
+    content: input.content,
+    modelUsed: input.modelUsed,
+    toolCalls: input.toolCalls,
+    createdAt: now,
+  };
+
+  await db.runAsync(
+    `INSERT OR REPLACE INTO ai_chat_messages (id, session_id, role, content, model_used, tool_calls_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    msg.id,
+    sessionId,
+    msg.role,
+    msg.content,
+    msg.modelUsed || null,
+    msg.toolCalls && msg.toolCalls.length > 0
+      ? JSON.stringify(msg.toolCalls)
+      : null,
+    msg.createdAt
+  );
+
+  // 更新会话摘要、计数与首问自动标题
+  const existingSession = await db.getFirstAsync<ChatSessionRow>(
+    `SELECT * FROM ai_chat_sessions WHERE id = ?`,
+    sessionId
+  );
+  if (existingSession) {
+    const nextCount = (existingSession.message_count || 0) + 1;
+    const cleanPreview = msg.content.replace(/\s+/g, ' ').trim().slice(0, 80);
+    let nextTitle = existingSession.title;
+    if (
+      msg.role === 'user' &&
+      (existingSession.title === '新对话' || existingSession.message_count === 0)
+    ) {
+      nextTitle = msg.content.replace(/\s+/g, ' ').trim().slice(0, 22) || '对话';
+    }
+    await db.runAsync(
+      `UPDATE ai_chat_sessions
+       SET title = ?, preview_text = ?, message_count = ?, updated_at = ?
+       WHERE id = ?`,
+      nextTitle,
+      cleanPreview,
+      nextCount,
+      now,
+      sessionId
+    );
+  }
+
+  return msg;
+}
+
+export interface ChatHistorySearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  sessionDate: string;
+  matchedMessages: {
+    role: 'user' | 'assistant';
+    contentSnippet: string;
+    createdAt: string;
+  }[];
+}
+
+export async function searchChatHistory(params: {
+  query?: string;
+  startDate?: string;
+  endDate?: string;
+  excludeSessionId?: string;
+  limit?: number;
+}): Promise<ChatHistorySearchHit[]> {
+  const db = await getDb();
+  const limit = Math.min(20, Math.max(1, params.limit || 8));
+  const sessions = await db.getAllAsync<ChatSessionRow>(
+    `SELECT * FROM ai_chat_sessions ORDER BY updated_at DESC LIMIT 80`
+  );
+
+  const q = (params.query || '').trim().toLowerCase();
+  const hits: ChatHistorySearchHit[] = [];
+
+  for (const s of sessions) {
+    if (params.excludeSessionId && s.id === params.excludeSessionId) continue;
+    const localDate = formatDateKey(new Date(s.created_at));
+    const updatedLocalDate = formatDateKey(new Date(s.updated_at));
+
+    if (
+      params.startDate &&
+      localDate < params.startDate &&
+      updatedLocalDate < params.startDate
+    ) {
+      continue;
+    }
+    if (params.endDate && localDate > params.endDate) {
+      continue;
+    }
+
+    const msgRows = await db.getAllAsync<ChatMessageRow>(
+      `SELECT * FROM ai_chat_messages WHERE session_id = ? ORDER BY created_at ASC`,
+      s.id
+    );
+    if (msgRows.length === 0) continue;
+
+    const titleMatches = !q || s.title.toLowerCase().includes(q);
+    const matchingMsgs = msgRows.filter(
+      (m) => titleMatches || m.content.toLowerCase().includes(q)
+    );
+
+    if (matchingMsgs.length > 0) {
+      hits.push({
+        sessionId: s.id,
+        sessionTitle: s.title,
+        sessionDate: localDate,
+        matchedMessages: matchingMsgs.slice(0, 6).map((m) => ({
+          role: m.role === 'user' ? 'user' : 'assistant',
+          contentSnippet: m.content.slice(0, 260),
+          createdAt: m.created_at,
+        })),
+      });
+      if (hits.length >= limit) break;
+    }
+  }
+
+  return hits;
+}
+
 // ==================== API Key Backup Cipher & Full JSON Backup ====================
-
-const BACKUP_CIPHER_KEY = 'PantryDietAI_LocalVault_2026_KeySalt!#9';
-
-function encryptApiKeyForBackup(plainKey: string): string {
-  const bytes = new TextEncoder().encode(plainKey);
-  const keyBytes = new TextEncoder().encode(BACKUP_CIPHER_KEY);
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    const k = keyBytes[i % keyBytes.length] ^ ((i * 31 + 17) & 0xff);
-    const enc = bytes[i] ^ k;
-    hex += enc.toString(16).padStart(2, '0');
-  }
-  return `enc_v1:${hex}`;
-}
-
-function decryptApiKeyFromBackup(stored: string): string {
-  if (!stored) return '';
-  if (!stored.startsWith('enc_v1:')) {
-    return stored;
-  }
-  const hex = stored.slice('enc_v1:'.length);
-  if (hex.length % 2 !== 0) return '';
-  const bytes = new Uint8Array(hex.length / 2);
-  const keyBytes = new TextEncoder().encode(BACKUP_CIPHER_KEY);
-  for (let i = 0; i < bytes.length; i++) {
-    const encByte = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    const k = keyBytes[i % keyBytes.length] ^ ((i * 31 + 17) & 0xff);
-    bytes[i] = encByte ^ k;
-  }
-  return new TextDecoder().decode(bytes);
-}
 
 export async function exportFullBackupJson(): Promise<void> {
   const db = await getDb();
@@ -1648,6 +1959,15 @@ export async function exportFullBackupJson(): Promise<void> {
   );
   const memos = allMemoRows.map(mapMemoRow);
 
+  const chatSessionRows = await db.getAllAsync<ChatSessionRow>(
+    `SELECT * FROM ai_chat_sessions ORDER BY updated_at DESC`
+  );
+  const chatSessions = chatSessionRows.map(mapChatSessionRow);
+  const chatMessageRows = await db.getAllAsync<ChatMessageRow>(
+    `SELECT * FROM ai_chat_messages ORDER BY created_at ASC`
+  );
+  const chatMessages = chatMessageRows.map(mapChatMessageRow);
+
   const allGroupsRows = await db.getAllAsync<DishGroupRow>(
     `SELECT * FROM dish_groups ORDER BY date DESC, created_at ASC`
   );
@@ -1672,7 +1992,7 @@ export async function exportFullBackupJson(): Promise<void> {
   }));
 
   const payload: FullBackupPayload = {
-    version: 5,
+    version: 6,
     exportedAt: new Date().toISOString(),
     goals,
     bodyProfile,
@@ -1685,6 +2005,8 @@ export async function exportFullBackupJson(): Promise<void> {
     memos,
     weightLogs,
     dayTrainingModes,
+    chatSessions,
+    chatMessages,
   };
 
   const dateTag = new Date().toISOString().slice(0, 10);
@@ -1854,6 +2176,39 @@ export async function applyBackupPayload(
       if (md === 'workout' || md === 'rest') {
         await setDayTrainingMode(dt, md);
       }
+    }
+  }
+
+  if (Array.isArray(parsed.chatSessions)) {
+    for (const cs of parsed.chatSessions) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO ai_chat_sessions (id, title, preview_text, message_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        cs.id,
+        cs.title,
+        cs.previewText || '',
+        cs.messageCount || 0,
+        cs.createdAt,
+        cs.updatedAt
+      );
+    }
+  }
+  if (Array.isArray(parsed.chatMessages)) {
+    for (const cm of parsed.chatMessages) {
+      if (!cm.sessionId) continue;
+      await db.runAsync(
+        `INSERT OR REPLACE INTO ai_chat_messages (id, session_id, role, content, model_used, tool_calls_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        cm.id,
+        cm.sessionId,
+        cm.role,
+        cm.content,
+        cm.modelUsed || null,
+        cm.toolCalls && cm.toolCalls.length > 0
+          ? JSON.stringify(cm.toolCalls)
+          : null,
+        cm.createdAt
+      );
     }
   }
 

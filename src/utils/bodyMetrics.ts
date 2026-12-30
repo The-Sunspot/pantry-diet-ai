@@ -254,39 +254,65 @@ export function computeDynamicDailyGoals(params: {
     Math.round(bmrKcal * 0.82)
   );
 
-  const restTargetKcal = Math.max(
-    safeMinCalories,
-    restTdeeKcal - dailyDeficitKcal
-  );
+  const rawRestTargetKcal = restTdeeKcal - dailyDeficitKcal;
+  const hitSafeMinFloor = rawRestTargetKcal < safeMinCalories;
+  const restTargetKcal = hitSafeMinFloor ? safeMinCalories : rawRestTargetKcal;
 
   const workoutBonusKcal =
     trainingMode === 'workout' ? Math.max(0, profile.workoutExtraKcal) : 0;
-  const finalCalories = restTargetKcal + workoutBonusKcal;
+  // 总目标卡路里严格等于算式结果，绝不被下方蛋白质/脂肪系数反向撑大！
+  const finalCalories = Math.round(restTargetKcal + workoutBonusKcal);
 
-  // 蛋白质：若体脂偏高（男 > 26% / 女 > 34%）且有去脂体重，按 LBM*2.2 与 体重*proteinPerKg 取温和值，避免虚高
-  const rawProtein = Math.round(refWeight * profile.proteinPerKg);
+  // 大基数科学配比优化（ISSN 运动营养指南）：
+  // 当 BMI >= 28 时，脂肪组织本身不需要按总体重配给 1.8g/kg 蛋白质与 0.85g/kg 脂肪（否则蛋白脂肪虚高、碳水被压到极低难坚持）。
+  // 有实测去脂体重 LBM 时参考 LBM；无体脂率时采用校正参考体重 AdjustedBW = IBW(BMI 22.5) + 0.32 * (W - IBW)
+  const heightM = Math.max(1.2, profile.heightCm / 100);
+  const currentBmi = refWeight / (heightM * heightM);
+  const idealWeightKg = 22.5 * heightM * heightM;
+  const macroRefWeightKg =
+    currentBmi >= 28 && refWeight > idealWeightKg
+      ? idealWeightKg + 0.32 * (refWeight - idealWeightKg)
+      : refWeight;
+
+  const rawProtein = Math.round(macroRefWeightKg * profile.proteinPerKg);
   const baseProtein =
-    refLbm !== null &&
-    ((profile.sex === 'male' && (refBf || 0) > 26) ||
-      (profile.sex === 'female' && (refBf || 0) > 34))
-      ? Math.min(rawProtein, Math.round(refLbm * 2.15))
+    refLbm !== null && currentBmi >= 28
+      ? Math.min(Math.round(refWeight * profile.proteinPerKg), Math.round(refLbm * 2.1))
       : rawProtein;
 
   // 运动日额外热量的 15% 补给蛋白质，85% 补给碳水（补充肌糖原）
   const extraProtein =
     workoutBonusKcal > 0 ? Math.round((workoutBonusKcal * 0.15) / 4) : 0;
-  const dailyProtein = Math.max(55, baseProtein + extraProtein);
+  let dailyProtein = Math.max(50, baseProtein + extraProtein);
+  let dailyFat = Math.max(30, Math.round(macroRefWeightKg * profile.fatPerKg));
 
-  const dailyFat = Math.max(35, Math.round(refWeight * profile.fatPerKg));
+  // 保底碳水至少 50g (200 kcal)；若高体重或大缺口下 蛋白+脂肪 超出可用热量预算，按比例温和缩放蛋白与脂肪，确保 P*4 + F*9 + C*4 === finalCalories
+  const minCarbsGrams = 50;
+  const maxProteinAndFatKcal = Math.max(
+    360,
+    finalCalories - minCarbsGrams * 4
+  );
+  const currentProteinAndFatKcal = dailyProtein * 4 + dailyFat * 9;
+  if (currentProteinAndFatKcal > maxProteinAndFatKcal) {
+    const scale = maxProteinAndFatKcal / currentProteinAndFatKcal;
+    dailyProtein = Math.max(45, Math.floor(dailyProtein * scale));
+    dailyFat = Math.max(25, Math.floor(dailyFat * scale));
+  }
 
-  const remainingForCarbs = finalCalories - dailyProtein * 4 - dailyFat * 9;
-  const dailyCarbs = Math.max(50, Math.round(remainingForCarbs / 4));
+  const remainingForCarbs = Math.max(
+    minCarbsGrams * 4,
+    finalCalories - dailyProtein * 4 - dailyFat * 9
+  );
+  const dailyCarbs = Math.max(minCarbsGrams, Math.round(remainingForCarbs / 4));
 
-  // 反算对齐后的总热量，确保 P*4 + C*4 + F*9 与展示卡路里一致
-  const alignedCalories = dailyProtein * 4 + dailyCarbs * 4 + dailyFat * 9;
+  const bonusPart =
+    workoutBonusKcal > 0 ? ` + 运动加碳 ${workoutBonusKcal}` : '';
+  const equationText = hitSafeMinFloor
+    ? `日常消耗 ${restTdeeKcal} - 减脂缺口 ${dailyDeficitKcal} → 触发健康保护底线 ${safeMinCalories}${bonusPart} = ${finalCalories} kcal`
+    : `日常消耗 ${restTdeeKcal} - 减脂缺口 ${dailyDeficitKcal}${bonusPart} = ${finalCalories} kcal`;
 
   const goals: UserGoals = {
-    dailyCalories: alignedCalories,
+    dailyCalories: finalCalories,
     dailyProtein,
     dailyFat,
     dailyCarbs,
@@ -299,6 +325,9 @@ export function computeDynamicDailyGoals(params: {
     bmrKcal,
     restTdeeKcal,
     dailyDeficitKcal,
+    safeMinCalories,
+    hitSafeMinFloor,
+    equationText,
     trainingMode,
     workoutBonusKcal,
     referenceWeightKg: round2(refWeight),

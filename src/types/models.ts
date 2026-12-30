@@ -223,6 +223,9 @@ export interface DynamicGoalComputation {
   bmrKcal: number;
   restTdeeKcal: number;
   dailyDeficitKcal: number;
+  safeMinCalories: number;
+  hitSafeMinFloor: boolean;
+  equationText: string;
   trainingMode: DayTrainingMode;
   workoutBonusKcal: number;
   referenceWeightKg: number;
@@ -319,12 +322,15 @@ export interface LocalUsageSummary {
 }
 
 export interface ChatContextScope {
-  type: 'day' | 'meal' | 'dish';
-  date: string;
+  type?: 'general' | 'day' | 'meal' | 'dish' | 'week' | 'month' | 'body';
+  date?: string;
   mealType?: MealType;
   dishGroupId?: string;
-  title: string;
-  contextMarkdown: string;
+  title?: string;
+  initialPrompt?: string;
+  autoSendInitialPrompt?: boolean;
+  startNewSession?: boolean;
+  contextMarkdown?: string;
 }
 
 export interface DraftDishGroup {
@@ -401,11 +407,28 @@ export interface ParsedMealDraft {
   mutations?: DayMealMutationOp[];
 }
 
+export interface ChatToolCallRecord {
+  toolName: string;
+  summary: string;
+  ok: boolean;
+}
+
+export interface AIChatSession {
+  id: string;
+  title: string;
+  previewText: string;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ChatMessage {
   id: string;
+  sessionId?: string;
   role: 'user' | 'assistant';
   content: string;
   modelUsed?: string;
+  toolCalls?: ChatToolCallRecord[];
   appliedChanges?: string[];
   undoSnapshot?: DishGroup[];
   undone?: boolean;
@@ -469,4 +492,6 @@ export interface FullBackupPayload {
   memos?: QuickMemoItem[];
   weightLogs?: BodyWeightRecord[];
   dayTrainingModes?: Record<string, DayTrainingMode>;
+  chatSessions?: AIChatSession[];
+  chatMessages?: ChatMessage[];
 }

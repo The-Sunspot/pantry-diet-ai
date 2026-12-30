@@ -24,6 +24,7 @@ import {
   getMonthCalorieMap,
   getRecentDailyMacroTotals,
   hardDeleteTrashedEntry,
+  listChatSessions,
   listIngredients,
   listQuickMemosByDate,
   listSavedRecipes,
@@ -61,6 +62,7 @@ import {
   DEFAULT_USER_GOALS,
 } from '../db/seedData';
 import {
+  AIChatSession,
   AIProviderConfig,
   AIRoutingConfig,
   BodyProfile,
@@ -78,6 +80,7 @@ import {
   TrashedItem,
   UserGoals,
 } from '../types/models';
+import { AppTabKey } from '../services/aiHarness';
 import { computeDynamicDailyGoals } from '../utils/bodyMetrics';
 import { formatDateKey, parseDateKey } from '../utils/nutrition';
 
@@ -94,6 +97,8 @@ const EMPTY_USAGE: LocalUsageSummary = {
 
 interface AppContextValue {
   ready: boolean;
+  activeTab: AppTabKey;
+  setActiveTab: (tab: AppTabKey) => void;
   selectedDate: string;
   setSelectedDate: (dateStr: string) => void;
   ingredients: Ingredient[];
@@ -101,6 +106,7 @@ interface AppContextValue {
   trashedItems: TrashedItem[];
   dayGroups: DishGroup[];
   dayMemos: QuickMemoItem[];
+  chatSessions: AIChatSession[];
   monthCalories: Record<string, number>;
   /** 当前生效的每日目标（开启自动动态目标时为科学公式+休息/运动日实时计算值） */
   goals: UserGoals;
@@ -116,8 +122,9 @@ interface AppContextValue {
   usageSummary: LocalUsageSummary;
 
   activeAdvisorScope: ChatContextScope | null;
-  openAdvisor: (scope: ChatContextScope) => void;
+  openAdvisor: (scope?: ChatContextScope) => void;
   closeAdvisor: () => void;
+  refreshChatSessions: () => Promise<AIChatSession[]>;
 
   refreshAll: () => Promise<void>;
   refreshTrash: () => Promise<void>;
@@ -208,6 +215,7 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
+  const [activeTab, setActiveTab] = useState<AppTabKey>('daily');
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     formatDateKey(new Date())
   );
@@ -216,6 +224,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [trashedItems, setTrashedItems] = useState<TrashedItem[]>([]);
   const [dayGroups, setDayGroups] = useState<DishGroup[]>([]);
   const [dayMemos, setDayMemos] = useState<QuickMemoItem[]>([]);
+  const [chatSessions, setChatSessions] = useState<AIChatSession[]>([]);
   const [monthCalories, setMonthCalories] = useState<Record<string, number>>(
     {}
   );
@@ -281,8 +290,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshMonthMap]
   );
 
+  const refreshChatSessions = useCallback(async () => {
+    const list = await listChatSessions(60);
+    setChatSessions(list);
+    return list;
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    const [g, bp, p, r, u, wLogs, tModes] = await Promise.all([
+    const [g, bp, p, r, u, wLogs, tModes, cSessions] = await Promise.all([
       loadUserGoals(),
       loadBodyProfile(),
       loadAIProviders(),
@@ -290,6 +305,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       getLocalUsageSummary(),
       listWeightRecords(120),
       loadDayTrainingModesMap(),
+      listChatSessions(60),
     ]);
     setManualGoals(g);
     setBodyProfile(bp);
@@ -298,6 +314,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setUsageSummary(u);
     setWeightLogs(wLogs);
     setDayTrainingModes(tModes);
+    setChatSessions(cSessions);
     await refreshDayAndPantry(selectedDate);
   }, [refreshDayAndPantry, selectedDate]);
 
@@ -615,8 +632,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const openAdvisor = useCallback((scope: ChatContextScope) => {
-    setActiveAdvisorScope(scope);
+  const openAdvisor = useCallback((scope?: ChatContextScope) => {
+    setActiveAdvisorScope(scope || { type: 'general' });
   }, []);
 
   const closeAdvisor = useCallback(() => {
@@ -628,6 +645,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider
       value={{
         ready,
+        activeTab,
+        setActiveTab,
         selectedDate,
         setSelectedDate,
         ingredients,
@@ -635,6 +654,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         trashedItems,
         dayGroups,
         dayMemos,
+        chatSessions,
         monthCalories,
         goals: effectiveGoals,
         manualGoals,
@@ -650,6 +670,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         activeAdvisorScope,
         openAdvisor,
         closeAdvisor,
+        refreshChatSessions,
         refreshAll,
         refreshTrash,
         refreshUsageSummary,

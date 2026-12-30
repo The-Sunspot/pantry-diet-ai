@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -25,8 +25,6 @@ import { SettingsScreen } from './src/screens/SettingsScreen';
 import { parseIncomingHealthSyncUrl } from './src/utils/appleHealthBridge';
 import { estimateBodyComposition } from './src/utils/bodyMetrics';
 
-type RootTab = 'daily' | 'memo' | 'body' | 'kitchen' | 'settings';
-
 function isIncomingLocalFileUrl(url: string | null): url is string {
   if (!url) return false;
   const lower = url.toLowerCase();
@@ -39,12 +37,14 @@ function isIncomingLocalFileUrl(url: string | null): url is string {
 function MainShell() {
   const {
     ready,
+    activeTab,
+    setActiveTab,
     dayMemos,
     bodyProfile,
+    openAdvisor,
     addWeightRecordAction,
     refreshAll,
   } = useApp();
-  const [activeTab, setActiveTab] = useState<RootTab>('daily');
   const incomingUrl = Linking.useLinkingURL();
   const handledUrlRef = useRef<string | null>(null);
 
@@ -182,6 +182,17 @@ function MainShell() {
         {activeTab === 'body' && <BodyTrendScreen />}
         {activeTab === 'kitchen' && <KitchenScreen />}
         {activeTab === 'settings' && <SettingsScreen />}
+
+        {/* 在非首页的其他页面提供轻量悬浮 AI 聊天入口，随时呼出统一管家操控全软件 */}
+        {activeTab !== 'daily' && (
+          <Pressable
+            style={styles.globalAiFab}
+            onPress={() => openAdvisor({ type: 'general' })}
+          >
+            <Ionicons name="chatbubbles" size={17} color="#FFFFFF" />
+            <Text style={styles.globalAiFabText}>AI</Text>
+          </Pressable>
+        )}
       </View>
 
       {/* 底部主导航栏 */}
@@ -283,6 +294,29 @@ const styles = StyleSheet.create({
   body: {
     flex: 1,
     backgroundColor: '#F8FAFC',
+    position: 'relative',
+  },
+  globalAiFab: {
+    position: 'absolute',
+    right: 16,
+    bottom: 72,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#0F172A',
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: 22,
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 5,
+  },
+  globalAiFabText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
   },
   loadingWrap: {
     flex: 1,
